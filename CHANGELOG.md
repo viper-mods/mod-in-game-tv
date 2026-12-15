@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.1.3
+
+- **Fixed: Focus / Emulator Pass-Through no longer leaves the VIper Mod Menu open or traps controller input.**
+  - Toggling **Focus / Emulator Pass-Through** ON from the VIper Mod Menu now immediately closes the menu (`menu.close()`) on the exact same tick, and `TvMenu::open` / `TvMenu::tick` enforce keeping the menu closed while Focus Mode is active so D-Pad, face buttons, and sticks never navigate or reopen the menu while playing PCSX2, RetroArch, Dolphin, or PPSSPP.
+  - Added full controller exit support (**hold `L3 + R3` for `0.65 s`** across XInput, DualSense, GameInput, and GTA VI `PAD_DEVICES`) alongside **`Esc`** on keyboard and the `focus_tv` hotkey, with an on-screen hint (`"Focus / Emulator Pass-Through ON — Press Esc or hold L3+R3 to exit"`) and a brief exit grace window so releasing `Esc` or `L3 + R3` never opens GTA VI's Pause Menu or triggers Special Ability.
+- **Fixed: Focus Camera facing the back of Jason's TV (VESA mount / power cord) instead of the front screen.**
+  - `compute_focus_camera` now trusts the TV prop's canonical RAGE `+Forward` front normal (`basis[1]`, `+X` on Jason's 55" TV) instead of flipping behind the TV when the player stood on the rear side.
+  - Updated **Go to: Jason's Living Room TV** teleport (`-2349.85, -5527.26, 7.02`) to drop you directly on the front screen side of Jason's TV, and added a per-model **Flip Focus Side (Front / Back)** toggle in **TV Target & Safehouses**.
+- **Fixed: video texture overwriting the TV's back plastic casing, stand, and rear ports.**
+  - Switched the default shader target to **`Auto (Screen Only)`** (`ShaderTarget::AutoScreen`), which detects dedicated front-screen glass / emissive display shaders (binding only `sh[5]` on Jason's 7-shader TV `0x5e8929157760868e`) and leaves the TV casing, vents, rear sticker, and stand completely untouched.
+
 ## v0.1.2
 
 - **Fixed ~19-Second Game Freeze / Start-Menu Hang on Windows**:

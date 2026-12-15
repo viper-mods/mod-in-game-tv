@@ -56,7 +56,8 @@ pub const SAFEHOUSE_SPOTS: &[SafehouseSpot] = &[
     SafehouseSpot {
         id: "jason_house_tv",
         name: "Jason's Living Room TV",
-        pos: Vec3::new(-2353.30, -5527.26, 7.02),
+        // Front screen side (+X) directly facing Jason's 55" living-room TV at (-2351.61, -5527.26, 6.62).
+        pos: Vec3::new(-2349.85, -5527.26, 7.02),
     },
     SafehouseSpot {
         id: "jason_house_bedroom",
@@ -112,8 +113,13 @@ pub struct TvCandidate {
     pub world_center: Vec3,
     /// World-space AABB dimensions `(size_x, size_y, size_z)` preserving Z as vertical height.
     pub world_extents: [f32; 3],
-    /// Unit horizontal normal perpendicular to the TV's thin screen face (sign resolved toward viewer).
+    /// Unit horizontal normal perpendicular to the TV's screen face (points out of the front screen
+    /// when `has_canonical_front` is true).
     pub screen_normal: Vec3,
+    /// True when `screen_normal` came from the prop's canonical RAGE `+Forward` (`basis[1]`) axis
+    /// (thin along local Y, e.g. Jason's TV) or a co-located emissive screen offset, so Focus
+    /// Camera should trust this front face instead of flipping to whichever side the player stood on.
+    pub has_canonical_front: bool,
     pub distance: f32,
     pub drawable: usize,
     pub shader_group: usize,
@@ -174,6 +180,9 @@ impl TvCandidate {
 /// Which shaders on the locked TV prop receive the live video feed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShaderTarget {
+    /// Automatically binds ONLY dedicated screen / glass / emissive display shaders (never the TV's
+    /// back casing, vents, bezel, or stand!), falling back to all shaders only on single-material props.
+    AutoScreen,
     All,
     Single(usize),
 }
@@ -181,6 +190,7 @@ pub enum ShaderTarget {
 impl ShaderTarget {
     pub fn label(self, count: usize) -> String {
         match self {
+            Self::AutoScreen => format!("Auto (Screen Only / {count} sh)"),
             Self::All => format!("All Shaders ({count})"),
             Self::Single(i) => format!("Shader #{i} of {count}"),
         }
@@ -188,29 +198,95 @@ impl ShaderTarget {
 
     pub fn next(self, count: usize) -> Self {
         if count <= 1 {
-            return Self::All;
+            return Self::AutoScreen;
         }
         match self {
-            Self::All => Self::Single(0),
+            Self::AutoScreen => Self::Single(0),
             Self::Single(i) if i + 1 < count => Self::Single(i + 1),
             Self::Single(_) => Self::All,
+            Self::All => Self::AutoScreen,
         }
     }
 
     pub fn to_store_i32(self) -> i32 {
         match self {
+            Self::AutoScreen => -2,
             Self::All => -1,
             Self::Single(i) => i as i32,
         }
     }
 
     pub fn from_store_i32(v: i32) -> Self {
-        if v < 0 {
-            Self::All
-        } else {
-            Self::Single(v as usize)
+        match v {
+            -2 => Self::AutoScreen,
+            -1 => Self::All,
+            x if x >= 0 => Self::Single(x as usize),
+            _ => Self::AutoScreen,
         }
     }
+}
+
+/// Texture variable hashes unique to TV screen / emissive / display-glass shaders (never present
+/// on standard opaque plastic TV casing, stand, or rear-panel materials).
+pub const SCREEN_ONLY_VAR_HASHES: &[u32] = &[
+    HASH_GLASS_SCREEN_A,     // 0x2F4646CF (e.g. Jason's TV front screen glass sh[5])
+    HASH_GLASS_SCREEN_B,     // 0x150EE289
+    HASH_EMISSIVE_TEXTURE,   // EmissiveTexture (0xAD65ABA5)
+    HASH_EMISSIVE_SCREEN_ALT,// TV emissive screen sampler (0xE5B043D3)
+    HASH_DYNAMIC_RT_TEX,     // Dynamic render target (0x8872DFD6)
+    0x8E0D_63EE,             // EmissiveTex
+    0x7ED3_18C5,             // ScreenTex
+    0xB672_60E6,             // VideoTex
+    0x4546_57CF,             // TvTex
+];
+
+/// Pure helper that selects which shader indices on a prop should be bound for `target`.
+///
+/// - `ShaderTarget::AutoScreen`: selects ONLY shaders flagged as dedicated screen/emissive/glass
+///   materials (`screen_flags[i] == true`). If none are flagged and `has_companion` is true, returns
+///   empty so only the dedicated `T10` emissive screen companion is bound (keeping the TV casing
+///   untouched). Only falls back to all shaders on simple props with no screen flags and no companion.
+/// - `ShaderTarget::Single(i)`: selects only index `i` (if in bounds).
+/// - `ShaderTarget::All`: selects every shader index.
+pub fn select_shader_indices(
+    target: ShaderTarget,
+    screen_flags: &[bool],
+    has_companion: bool,
+) -> Vec<usize> {
+    let n = screen_flags.len();
+    match target {
+        ShaderTarget::Single(want) => {
+            if want < n {
+                alloc::vec![want]
+            } else {
+                Vec::new()
+            }
+        }
+        ShaderTarget::All => (0..n).collect(),
+        ShaderTarget::AutoScreen => {
+            let screen_only: Vec<usize> = screen_flags
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &is_screen)| is_screen.then_some(i))
+                .collect();
+            if !screen_only.is_empty() {
+                screen_only
+            } else if has_companion {
+                Vec::new()
+            } else {
+                (0..n).collect()
+            }
+        }
+    }
+}
+
+fn shader_is_screen_material(sh: usize) -> bool {
+    if !plausible(sh) || !is_readable(sh, 0x40) {
+        return false;
+    }
+    SCREEN_ONLY_VAR_HASHES
+        .iter()
+        .any(|&vh| shader_var_slot(sh, vh, 0).is_some())
 }
 
 /// Saved original shader sampler slot with streaming-ref preservation for crash-free updates/restore.
@@ -249,7 +325,18 @@ impl ActiveTvBinding {
         let view = image_view(sga_image)?;
         let mut saved = Vec::new();
 
-        // 1. Bind the main TV prop's shaders (all or chosen screen shader).
+        // 1. Bind the main TV prop's shader(s) — in `AutoScreen` mode this binds ONLY dedicated
+        //    front-screen glass / emissive shaders (e.g. `sh[5]` on Jason's 7-shader TV), leaving
+        //    the TV's back plastic, vents, HDMI panel, and stand completely untouched!
+        let has_live_companion = cand.companion.as_ref().is_some_and(|comp| {
+            entity_still_matches(
+                comp.entity_ptr,
+                comp.pool_type,
+                comp.model_hash,
+                comp.drawable,
+                comp.shader_group,
+            )
+        });
         bind_entity_shaders(
             cand.entity_ptr,
             cand.pool_type,
@@ -257,20 +344,15 @@ impl ActiveTvBinding {
             cand.drawable,
             cand.shader_group,
             target,
+            has_live_companion,
             view,
             &mut saved,
         );
 
         // 2. Bind any co-located T10 emissive screen companion (e.g., Jason's TV glow/video screen).
         let before_comp = saved.len();
-        if let Some(comp) = cand.companion.as_ref() {
-            if entity_still_matches(
-                comp.entity_ptr,
-                comp.pool_type,
-                comp.model_hash,
-                comp.drawable,
-                comp.shader_group,
-            ) {
+        if has_live_companion {
+            if let Some(comp) = cand.companion.as_ref() {
                 bind_entity_shaders(
                     comp.entity_ptr,
                     comp.pool_type,
@@ -278,6 +360,7 @@ impl ActiveTvBinding {
                     comp.drawable,
                     comp.shader_group,
                     ShaderTarget::All,
+                    false,
                     view,
                     &mut saved,
                 );
@@ -389,6 +472,7 @@ fn bind_entity_shaders(
     drawable: usize,
     shader_group: usize,
     target: ShaderTarget,
+    has_companion: bool,
     view: usize,
     saved: &mut Vec<SavedSlot>,
 ) {
@@ -396,12 +480,13 @@ fn bind_entity_shaders(
     if shaders.is_empty() {
         return;
     }
-    for (si, &sh) in shaders.iter().enumerate() {
-        if let ShaderTarget::Single(want) = target {
-            if si != want {
-                continue;
-            }
-        }
+    let screen_flags: Vec<bool> = shaders
+        .iter()
+        .map(|&sh| shader_is_screen_material(sh))
+        .collect();
+    let chosen = select_shader_indices(target, &screen_flags, has_companion);
+    for si in chosen {
+        let sh = shaders[si];
         if !plausible(sh) || !is_readable(sh, 0x40) {
             continue;
         }
@@ -698,13 +783,18 @@ fn entity_basis(ptr: usize) -> [Vec3; 3] {
     ]
 }
 
-/// Computes `(world_center, world_extents, horizontal_screen_normal)` from entity transform + local AABB.
+/// Computes `(world_center, world_extents, horizontal_screen_normal, has_canonical_front)` from
+/// entity transform + local AABB.
+///
+/// In RAGE (`GTA V` / `GTA VI`), TV props modeled wide along local X and thin along local Y
+/// (`ly < lx`, including Jason's 55" TV `0x5e8929157760868e`) have their front screen facing
+/// `+Forward` (`basis[1]`).
 pub fn compute_world_bounds_and_normal(
     pos: Vec3,
     basis: [Vec3; 3],
     lmin: [f32; 3],
     lmax: [f32; 3],
-) -> (Vec3, [f32; 3], Vec3) {
+) -> (Vec3, [f32; 3], Vec3, bool) {
     let mut wmin = [f32::MAX; 3];
     let mut wmax = [f32::MIN; 3];
     for ix in 0..2 {
@@ -733,8 +823,10 @@ pub fn compute_world_bounds_and_normal(
     let wex = [wmax[0] - wmin[0], wmax[1] - wmin[1], wmax[2] - wmin[2]];
 
     // The screen normal is the horizontal entity axis corresponding to the thinner local XY extent.
+    // When thin along local Y (`ly < lx`), `basis[1]` (+Forward) is RAGE's canonical front face!
     let lx = lmax[0] - lmin[0];
     let ly = lmax[1] - lmin[1];
+    let has_canonical_front = ly < lx;
     let raw_n = if lx < ly { basis[0] } else { basis[1] };
     let hlen = viper::glb::sqrt_f32(raw_n.x * raw_n.x + raw_n.y * raw_n.y);
     let normal = if hlen > 1e-4 {
@@ -742,18 +834,25 @@ pub fn compute_world_bounds_and_normal(
     } else {
         Vec3::new(0.0, 1.0, 0.0)
     };
-    (center, wex, normal)
+    (center, wex, normal, has_canonical_front)
 }
 
 /// Computes the exact level eye-height Focus Camera `(cam_pos, look_target)` directly in front of
-/// the TV's screen center, on the viewer's side of the panel (never pointing at the floor!).
+/// the TV's front glass screen (never staring at the VESA mount/back panel!).
+///
+/// - When `has_canonical_front` is `true`, trusts the TV's canonical `+Forward` front normal
+///   regardless of whether the player stood behind the TV when activating Focus Mode.
+/// - When `has_canonical_front` is `false` (ambiguous thin-along-X prop), orients toward
+///   `player_pos`.
+/// - `flip_side = true` explicitly flips to the opposite side (for user override on unusual props).
 pub fn compute_focus_camera(
     screen_center: Vec3,
     screen_normal: Vec3,
+    has_canonical_front: bool,
+    flip_side: bool,
     width_m: f32,
     player_pos: Vec3,
 ) -> (Vec3, Vec3) {
-    // Orient normal so it points toward the player's side of the TV screen.
     let to_player_x = player_pos.x - screen_center.x;
     let to_player_y = player_pos.y - screen_center.y;
     let mut nx = screen_normal.x;
@@ -772,7 +871,11 @@ pub fn compute_focus_camera(
             ny = 1.0;
         }
     }
-    if nx * to_player_x + ny * to_player_y < 0.0 {
+    if !has_canonical_front && nx * to_player_x + ny * to_player_y < 0.0 {
+        nx = -nx;
+        ny = -ny;
+    }
+    if flip_side {
         nx = -nx;
         ny = -ny;
     }
@@ -944,7 +1047,7 @@ fn scan_emissive_companions(center: Vec3, radius: f32) -> Vec<EmissiveCompanion>
         }
         let (wc, wex) = match read_local_aabb(ptr, drw) {
             Some((mn, mx)) => {
-                let (c, e, _) = compute_world_bounds_and_normal(pos, entity_basis(ptr), mn, mx);
+                let (c, e, _, _) = compute_world_bounds_and_normal(pos, entity_basis(ptr), mn, mx);
                 (c, e)
             }
             None => (pos, [0.0, 0.0, 0.0]),
@@ -1015,7 +1118,7 @@ pub fn scan_nearby_tvs(
                 continue;
             };
             let basis = entity_basis(ptr);
-            let (world_center, world_extents, screen_normal) =
+            let (world_center, world_extents, screen_normal, has_canonical_front) =
                 compute_world_bounds_and_normal(pos, basis, lmin, lmax);
 
             let width = world_extents[0].max(world_extents[1]);
@@ -1095,6 +1198,7 @@ pub fn scan_nearby_tvs(
                 world_center,
                 world_extents,
                 screen_normal,
+                has_canonical_front,
                 distance: dist,
                 drawable: drw,
                 shader_group: sg,

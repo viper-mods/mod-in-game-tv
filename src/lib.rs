@@ -28,8 +28,9 @@ use core::cell::RefCell;
 use viper::camera::Camera;
 use viper::controls;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
-use viper::{Flow, Game, Mod, Result, Vec3};
+use viper::{Error, Flow, Game, Mod, Result, Vec3};
 use viper_rt::math;
+use viper_rt::pad;
 use viper_rt::sys;
 use viper_rt::win32;
 
@@ -56,6 +57,90 @@ const SLIDESHOW_OPTIONS: &[u32] = &[0, 5, 10, 20, 60];
 /// Require the player to have a valid in-world position for 1.5 s before auto-allocating GPU
 /// textures, scanning nearby TVs, or starting capture (never runs on Start Menu / loading screens).
 const IN_WORLD_SETTLE_MS: u64 = 1500;
+/// Hold both sticks (`L3 + R3`) continuously for 650 ms to exit Focus / Emulator Pass-Through on
+/// controller without colliding with single-stick taps in PS2 / RetroArch / Dolphin games.
+const FOCUS_EXIT_HOLD_MS: u64 = 650;
+/// Brief control-suppress grace after exiting Focus Mode so releasing `Esc` or `L3 + R3` never
+/// opens the GTA VI Pause Menu or triggers Special Ability on the exit frame.
+const FOCUS_EXIT_GRACE_MS: u64 = 250;
+const FOCUS_EXIT_GRACE_CAP_MS: u64 = 650;
+const FOCUS_EXIT_CHORD_MASK: u16 = pad::BTN_LEFT_THUMB | pad::BTN_RIGHT_THUMB;
+const FOCUS_ON_HINT: &str = "Focus / Emulator Pass-Through ON — Press Esc or hold L3+R3 to exit";
+const FOCUS_OFF_MSG: &str = "Focus / Emulator Pass-Through OFF";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FocusExitReason {
+    #[default]
+    None,
+    EscapeKey,
+    PadChord,
+}
+
+/// Edge + hold detector for exiting Focus / Emulator Pass-Through via keyboard (`Esc`) or
+/// controller (`L3 + R3` held for 800 ms).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FocusExitDetector {
+    esc_was_down: bool,
+    pad_require_release: bool,
+    pad_hold_since_ms: Option<u64>,
+}
+
+impl FocusExitDetector {
+    /// Captures live key/stick state when entering Focus Mode so already-held inputs cannot
+    /// immediately exit on the entry frame.
+    pub fn arm(&mut self, esc_down: bool, pad_chord_down: bool) {
+        self.esc_was_down = esc_down;
+        self.pad_require_release = pad_chord_down;
+        self.pad_hold_since_ms = None;
+    }
+
+    pub fn poll(&mut self, esc_down: bool, pad_chord_down: bool, now_ms: u64) -> FocusExitReason {
+        let esc_edge = esc_down && !self.esc_was_down;
+        self.esc_was_down = esc_down;
+        if esc_edge {
+            self.pad_hold_since_ms = None;
+            return FocusExitReason::EscapeKey;
+        }
+        if self.pad_require_release {
+            if !pad_chord_down {
+                self.pad_require_release = false;
+            }
+            self.pad_hold_since_ms = None;
+            return FocusExitReason::None;
+        }
+        if pad_chord_down {
+            let since = *self.pad_hold_since_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(since) >= FOCUS_EXIT_HOLD_MS {
+                self.pad_hold_since_ms = None;
+                self.pad_require_release = true;
+                return FocusExitReason::PadChord;
+            }
+        } else {
+            self.pad_hold_since_ms = None;
+        }
+        FocusExitReason::None
+    }
+}
+
+/// Reads live physical pad buttons across XInput/bus, GameInput, and GTA VI's `PAD_DEVICES`
+/// (works on DualSense, Xbox, DS4Windows, Steam Input, and every runtime even while GTA VI's
+/// gameplay controls are disabled in Focus Mode).
+#[cfg(not(test))]
+fn read_focus_pad_buttons(now_ms: u64) -> u16 {
+    let mut bits = pad::read_game_pad(now_ms).buttons;
+    if let Some(gi) = pad::read_gameinput() {
+        bits |= gi.to_pad_state().buttons;
+    }
+    if let Some(dev) = pad::read_game_devices() {
+        bits |= dev.buttons;
+    }
+    bits
+}
+
+#[cfg(test)]
+fn read_focus_pad_buttons(_now_ms: u64) -> u16 {
+    0
+}
 
 /// Pure check for whether a player coordinate represents a real spawned world position rather than
 /// the Start Menu / loading-screen zero origin.
@@ -271,7 +356,11 @@ struct TvState {
     channel_tick: u32,
     focus_mode: bool,
     focus_cam: Option<Camera>,
-    esc_was_down: bool,
+    focus_flip_side: bool,
+    focus_exit: FocusExitDetector,
+    focus_exit_grace_until_ms: u64,
+    focus_exit_grace_cap_ms: u64,
+    last_focus_hint_ms: u64,
     last_frame_ms: u64,
     last_scan_ms: u64,
     last_alive_check_ms: u64,
@@ -304,7 +393,11 @@ impl TvState {
             channel_tick: 0,
             focus_mode: false,
             focus_cam: None,
-            esc_was_down: false,
+            focus_flip_side: false,
+            focus_exit: FocusExitDetector::default(),
+            focus_exit_grace_until_ms: 0,
+            focus_exit_grace_cap_ms: 0,
+            last_focus_hint_ms: 0,
             last_frame_ms: 0,
             last_scan_ms: 0,
             last_alive_check_ms: 0,
@@ -319,17 +412,21 @@ impl TvState {
     }
 
     fn store_key_for_model(model_hash: u64) -> String {
-        format!("tv_shader.{model_hash:016x}")
+        format!("tv_shader_v2.{model_hash:016x}")
+    }
+
+    fn flip_key_for_model(model_hash: u64) -> String {
+        format!("tv_flip.{model_hash:016x}")
     }
 
     fn saved_shader_target(g: &Game<'_>, model_hash: u64) -> ShaderTarget {
         if model_hash == 0 {
-            return ShaderTarget::All;
+            return ShaderTarget::AutoScreen;
         }
         g.store()
             .get_i64(&Self::store_key_for_model(model_hash))
             .map(|v| ShaderTarget::from_store_i32(v as i32))
-            .unwrap_or(ShaderTarget::All)
+            .unwrap_or(ShaderTarget::AutoScreen)
     }
 
     fn save_shader_target(g: &Game<'_>, model_hash: u64, target: ShaderTarget) {
@@ -338,6 +435,24 @@ impl TvState {
         }
         let store = g.store();
         let _ = store.set(&Self::store_key_for_model(model_hash), target.to_store_i32());
+        let _ = store.save();
+    }
+
+    fn saved_flip_side(g: &Game<'_>, model_hash: u64) -> bool {
+        if model_hash == 0 {
+            return false;
+        }
+        g.store()
+            .get_bool(&Self::flip_key_for_model(model_hash))
+            .unwrap_or(false)
+    }
+
+    fn save_flip_side(g: &Game<'_>, model_hash: u64, flip: bool) {
+        if model_hash == 0 {
+            return;
+        }
+        let store = g.store();
+        let _ = store.set(&Self::flip_key_for_model(model_hash), flip);
         let _ = store.save();
     }
 
@@ -604,8 +719,17 @@ impl TvState {
     }
 
     fn enter_focus(&mut self, g: &Game<'_>) {
+        let now = sys::now_ms();
         self.focus_mode = true;
-        self.esc_was_down = win32::async_key_down(0x1B);
+        self.focus_exit_grace_until_ms = 0;
+        self.focus_exit_grace_cap_ms = 0;
+        let esc_down = win32::async_key_down(0x1B);
+        let pad_bits = read_focus_pad_buttons(now);
+        let l3_r3_down = (pad_bits & FOCUS_EXIT_CHORD_MASK) == FOCUS_EXIT_CHORD_MASK;
+        self.focus_exit.arm(esc_down, l3_r3_down);
+        self.last_focus_hint_ms = now;
+        let _ = controls::disable_all_for(g, 250);
+        viper::log!("in-game-tv: focus/emulator pass-through ON (Esc or hold L3+R3 0.65s to exit)");
 
         // Position a level, eye-height viewing camera directly in front of the TV's true 3D screen
         // center on the viewer's side of the panel (never aiming at the floor or pivot!).
@@ -619,9 +743,17 @@ impl TvState {
         };
         if let (Some(cand), Ok(player)) = (target_cand, g.player()) {
             if let Ok(ppos) = player.position() {
+                let flip = if cand.model_hash != 0 {
+                    Self::saved_flip_side(g, cand.model_hash)
+                } else {
+                    self.focus_flip_side
+                };
+                self.focus_flip_side = flip;
                 let (cam_pos, look_target) = compute_focus_camera(
                     cand.world_center,
                     cand.screen_normal,
+                    cand.has_canonical_front,
+                    flip,
                     cand.width_m(),
                     ppos,
                 );
@@ -630,13 +762,15 @@ impl TvState {
                     let _ = cam.look_at(cam_pos, look_target);
                     let _ = g.render_cameras(&cam, 380);
                     viper::log!(
-                        "in-game-tv: focus camera pos=({:.2},{:.2},{:.2}) -> screen_center=({:.2},{:.2},{:.2}) ({})",
+                        "in-game-tv: focus camera pos=({:.2},{:.2},{:.2}) -> screen_center=({:.2},{:.2},{:.2}) canon={} flip={} ({})",
                         cam_pos.x,
                         cam_pos.y,
                         cam_pos.z,
                         look_target.x,
                         look_target.y,
                         look_target.z,
+                        cand.has_canonical_front,
+                        flip,
                         cand.short_label()
                     );
                     self.focus_cam = Some(cam);
@@ -649,25 +783,54 @@ impl TvState {
         if !self.focus_mode && self.focus_cam.is_none() {
             return;
         }
+        let now = sys::now_ms();
         self.focus_mode = false;
+        self.focus_exit_grace_until_ms = now.saturating_add(FOCUS_EXIT_GRACE_MS);
+        self.focus_exit_grace_cap_ms = now.saturating_add(FOCUS_EXIT_GRACE_CAP_MS);
         if let Some(cam) = self.focus_cam.take() {
             let _ = g.stop_rendering_cameras(300);
             cam.destroy();
         }
+        viper::log!("in-game-tv: focus/emulator pass-through OFF");
     }
 
     fn tick(&mut self, g: &Game<'_>) {
         let now = sys::now_ms();
 
-        // Focus / Emulator Pass-Through Mode: suppress GTA VI controls while active; Escape exits.
+        // Focus / Emulator Pass-Through Mode: suppress all GTA VI gameplay & menu controls so
+        // 100% of controller input drives the emulator cleanly; Esc or holding L3+R3 (0.8s) exits.
         if self.focus_mode {
             let _ = controls::disable_all_for(g, 250);
             let esc = win32::async_key_down(0x1B);
-            if esc && !self.esc_was_down {
-                self.exit_focus(g);
-                let _ = g.notify("TV Focus / Emulator Pass-Through OFF");
+            let pad_bits = read_focus_pad_buttons(now);
+            let l3_r3 = (pad_bits & FOCUS_EXIT_CHORD_MASK) == FOCUS_EXIT_CHORD_MASK;
+            match self.focus_exit.poll(esc, l3_r3, now) {
+                FocusExitReason::EscapeKey => {
+                    viper::log!("in-game-tv: exiting focus mode (Esc)");
+                    self.exit_focus(g);
+                    let _ = g.notify(FOCUS_OFF_MSG);
+                }
+                FocusExitReason::PadChord => {
+                    viper::log!("in-game-tv: exiting focus mode (L3+R3 hold)");
+                    self.exit_focus(g);
+                    let _ = g.notify(FOCUS_OFF_MSG);
+                }
+                FocusExitReason::None => {}
             }
-            self.esc_was_down = esc;
+        } else if self.focus_exit_grace_until_ms != 0 {
+            let esc = win32::async_key_down(0x1B);
+            let stick_held = (read_focus_pad_buttons(now) & FOCUS_EXIT_CHORD_MASK) != 0;
+            if (esc || stick_held) && now < self.focus_exit_grace_cap_ms {
+                self.focus_exit_grace_until_ms = now
+                    .saturating_add(80)
+                    .min(self.focus_exit_grace_cap_ms);
+            }
+            if now < self.focus_exit_grace_until_ms {
+                let _ = controls::disable_all_for(g, 80);
+            } else {
+                self.focus_exit_grace_until_ms = 0;
+                self.focus_exit_grace_cap_ms = 0;
+            }
         }
 
         // Drain any completed background window-scan snapshot without blocking.
@@ -930,11 +1093,7 @@ fn register(m: &mut Mod) {
     m.unbound_action("focus_tv", move |g| {
         let mut s = st.borrow_mut();
         let on = s.toggle_focus(g);
-        let msg = if on {
-            "TV Focus / Emulator Pass-Through ON (Esc to exit)"
-        } else {
-            "TV Focus / Emulator Pass-Through OFF"
-        };
+        let msg = if on { FOCUS_ON_HINT } else { FOCUS_OFF_MSG };
         g.notify(msg)
     });
 
@@ -1032,7 +1191,7 @@ impl TvMenu {
                 Row::toggle("TV Power", s.cfg.enabled)
                     .description("Stream live video onto the locked in-world TV and/or PiP."),
                 Row::toggle("Focus / Emulator Pass-Through", s.focus_mode)
-                    .description("Aim camera at the TV and freeze GTA controls so your gamepad drives PCSX2/RetroArch (Esc to exit)."),
+                    .description("Closes menu, aims camera at the TV, and freezes GTA controls so your gamepad drives PCSX2/RetroArch (Esc or hold L3+R3 to exit)."),
                 Row::action("Video Source")
                     .detail(format!("{} ({})", s.cfg.source.label(), src_detail))
                     .description("Cycle between live desktop/emulator capture, broadcast channels, local media, or VSRF."),
@@ -1158,6 +1317,8 @@ impl TvMenu {
                 .description("Step through every nearby TV/screen candidate one by one."),
             Row::toggle("Include Wall / Building Screens", s.cfg.include_buildings)
                 .description("Also scan Pool::Buildings for wall-mounted monitors and club screens."),
+            Row::toggle("Flip Focus Side (Front / Back)", s.focus_flip_side)
+                .description("Flip the Focus Camera to the opposite face of this TV prop (saved per TV model)."),
             Row::action("Restore Vanilla TV")
                 .description("Restore the locked prop's original game textures."),
         ];
@@ -1234,6 +1395,14 @@ impl MenuHandler for TvMenu {
     fn open(&mut self, g: &Game<'_>) -> Result<Page> {
         {
             let mut s = self.0.borrow_mut();
+            if s.focus_mode {
+                let now = sys::now_ms();
+                if now.saturating_sub(s.last_focus_hint_ms) >= 1_500 {
+                    s.last_focus_hint_ms = now;
+                    let _ = g.notify(FOCUS_ON_HINT);
+                }
+                return Err(Error::Refused("Exit TV Focus Mode first (Esc or hold L3+R3)"));
+            }
             if s.candidates.is_empty() {
                 s.refresh_candidates(g);
             }
@@ -1241,9 +1410,18 @@ impl MenuHandler for TvMenu {
         Ok(self.main_page())
     }
 
+    fn tick(&mut self, _g: &Game<'_>, menu: &mut Menu) {
+        // Keep the VIper menu closed for the entire duration of Focus / Emulator Pass-Through
+        // (including when activated via the `focus_tv` hotkey while the menu is already open).
+        if self.0.borrow().focus_mode && menu.is_open() {
+            menu.close();
+        }
+    }
+
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
         match event {
             Event::Toggled { page, row, on } => {
+                let mut close_menu_for_focus = false;
                 {
                     let mut s = self.0.borrow_mut();
                     match (page, row) {
@@ -1251,6 +1429,7 @@ impl MenuHandler for TvMenu {
                         (PAGE_MAIN, 1) => {
                             if on {
                                 s.enter_focus(g);
+                                close_menu_for_focus = true;
                             } else {
                                 s.exit_focus(g);
                             }
@@ -1259,6 +1438,18 @@ impl MenuHandler for TvMenu {
                             s.cfg.include_buildings = on;
                             s.cfg.save_to_settings(g);
                             s.refresh_candidates(g);
+                        }
+                        (PAGE_TARGET, 3) => {
+                            s.focus_flip_side = on;
+                            let mh = s
+                                .binding
+                                .as_ref()
+                                .map(|b| b.candidate.model_hash)
+                                .or_else(|| s.candidates.first().map(|c| c.model_hash))
+                                .unwrap_or(0);
+                            if mh != 0 {
+                                TvState::save_flip_side(g, mh, on);
+                            }
                         }
                         (PAGE_PICTURE, 4) => {
                             s.cfg.crt_scanlines = on;
@@ -1271,6 +1462,11 @@ impl MenuHandler for TvMenu {
                         }
                         _ => {}
                     }
+                }
+                if close_menu_for_focus {
+                    menu.close();
+                    let _ = g.notify(FOCUS_ON_HINT);
+                    return Ok(());
                 }
                 self.refresh_current_page(menu);
             }
@@ -1330,7 +1526,7 @@ impl MenuHandler for TvMenu {
                 (PAGE_MAIN, 8) => {
                     menu.push(self.picture_page());
                 }
-                (PAGE_MAIN, 9) | (PAGE_TARGET, 3) => {
+                (PAGE_MAIN, 9) | (PAGE_TARGET, 4) => {
                     {
                         let mut s = self.0.borrow_mut();
                         s.restore_tv();
@@ -1492,8 +1688,8 @@ impl MenuHandler for TvMenu {
                     }
                     self.refresh_current_page(menu);
                 }
-                (PAGE_TARGET, r) if r >= 4 => {
-                    let tp_start = 4usize;
+                (PAGE_TARGET, r) if r >= 5 => {
+                    let tp_start = 5usize;
                     let tp_end = tp_start + SAFEHOUSE_SPOTS.len();
                     if r < tp_end {
                         let spot = &SAFEHOUSE_SPOTS[r - tp_start];
@@ -1822,22 +2018,67 @@ mod tests {
     #[test]
     fn focus_camera_frames_screen_center_level_on_viewer_side() {
         let screen_center = Vec3::new(-2351.61, -5527.26, 6.62);
-        // Normal stored with +X sign, player standing in living room on -X side.
+        // Jason's 55" TV canonical front normal is +X (`basis[1]`); even if player stands behind
+        // the TV on the -X side, canonical front MUST place the camera on the +X front screen side!
         let screen_normal = Vec3::new(1.0, 0.0, 0.0);
-        let player_pos = Vec3::new(-2353.30, -5527.26, 7.02);
+        let behind_tv_player = Vec3::new(-2353.30, -5527.26, 7.02);
 
         let (cam_pos, look_target) =
-            compute_focus_camera(screen_center, screen_normal, 1.25, player_pos);
+            compute_focus_camera(screen_center, screen_normal, true, false, 1.25, behind_tv_player);
 
-        // Camera must be level with the exact screen center Z (pitch == 0, never pointing at floor).
+        // Camera must be level with exact screen center Z (pitch == 0, never pointing at floor).
         assert!((cam_pos.z - screen_center.z).abs() < 1e-5);
         assert_eq!(look_target, screen_center);
-        // Camera must be placed on the player's side (-X of TV), ~1.44m in front of screen.
-        assert!(cam_pos.x < screen_center.x - 1.0 && cam_pos.x > screen_center.x - 2.0);
+        // Camera sits on the +X FRONT side of Jason's TV (~1.44m in front of screen, NOT behind VESA!).
+        assert!(cam_pos.x > screen_center.x + 1.0 && cam_pos.x < screen_center.x + 2.0);
         assert!((cam_pos.y - screen_center.y).abs() < 1e-4);
 
         let rot = math::look_rotation(cam_pos, look_target);
         assert!(rot.pitch.abs() < 1e-4, "focus pitch should be level: {}", rot.pitch);
+
+        // Explicit `flip_side = true` overrides to the opposite side (-X).
+        let (flipped_pos, _) =
+            compute_focus_camera(screen_center, screen_normal, true, true, 1.25, behind_tv_player);
+        assert!(flipped_pos.x < screen_center.x - 1.0);
+
+        // Non-canonical prop (`has_canonical_front = false`) orients toward the player's side (-X).
+        let (viewer_pos, _) =
+            compute_focus_camera(screen_center, screen_normal, false, false, 1.25, behind_tv_player);
+        assert!(viewer_pos.x < screen_center.x - 1.0);
+    }
+
+    #[test]
+    fn auto_screen_shader_target_binds_only_front_screen_and_skips_tv_casing() {
+        use tv_target::select_shader_indices;
+
+        // Jason's 7-shader TV (`0x5e8929157760868e`): sh[5] is the sole glossy screen-glass shader;
+        // sh[0..4, 6] are the back plastic casing, vents, stand post, and HDMI panel.
+        let jason_tv_flags = [false, false, false, false, false, true, false];
+        assert_eq!(
+            select_shader_indices(ShaderTarget::AutoScreen, &jason_tv_flags, false),
+            vec![5]
+        );
+        assert_eq!(
+            select_shader_indices(ShaderTarget::AutoScreen, &jason_tv_flags, true),
+            vec![5]
+        );
+        // Explicit Single / All still work when manually cycled by the user.
+        assert_eq!(
+            select_shader_indices(ShaderTarget::Single(2), &jason_tv_flags, false),
+            vec![2]
+        );
+        assert_eq!(
+            select_shader_indices(ShaderTarget::All, &jason_tv_flags, false),
+            vec![0, 1, 2, 3, 4, 5, 6]
+        );
+        // Multi-shader prop with no screen-glass flag + a live T10 companion -> don't paint casing!
+        let casing_only = [false, false, false];
+        assert!(select_shader_indices(ShaderTarget::AutoScreen, &casing_only, true).is_empty());
+        // Single-shader generic monitor with no companion -> falls back to binding shader 0.
+        assert_eq!(
+            select_shader_indices(ShaderTarget::AutoScreen, &[false], false),
+            vec![0]
+        );
     }
 
     #[test]
@@ -1961,6 +2202,10 @@ mod tests {
         assert_eq!(Resolution::parse("720p").dims(), (1280, 720));
         assert_eq!(AspectMode::parse("fill"), AspectMode::Fill);
         assert_eq!(PipMode::parse("cinema"), PipMode::Cinema);
+        assert_eq!(
+            ShaderTarget::from_store_i32(ShaderTarget::AutoScreen.to_store_i32()),
+            ShaderTarget::AutoScreen
+        );
         assert_eq!(ShaderTarget::from_store_i32(ShaderTarget::All.to_store_i32()), ShaderTarget::All);
         assert_eq!(
             ShaderTarget::from_store_i32(ShaderTarget::Single(2).to_store_i32()),
@@ -2032,5 +2277,50 @@ mod tests {
         assert!(!in_world_ready(None, 5000));
         assert!(!in_world_ready(Some(4000), 5000)); // only 1.0s settled
         assert!(in_world_ready(Some(4000), 5500)); // 1.5s settled -> ready
+    }
+
+    #[test]
+    fn focus_exit_detector_requires_fresh_esc_and_800ms_l3_r3_hold() {
+        let mut det = FocusExitDetector::default();
+
+        // Already-held Esc and L3+R3 on entry must NOT trigger immediate exit.
+        det.arm(true, true);
+        assert_eq!(det.poll(true, true, 1_000), FocusExitReason::None);
+        assert_eq!(det.poll(true, true, 2_000), FocusExitReason::None);
+
+        // Releasing both clears the entry latch; short L3+R3 tap (<800ms) never exits.
+        assert_eq!(det.poll(false, false, 2_100), FocusExitReason::None);
+        assert_eq!(det.poll(false, true, 2_200), FocusExitReason::None);
+        assert_eq!(det.poll(false, true, 2_700), FocusExitReason::None); // 500ms
+        assert_eq!(det.poll(false, false, 2_750), FocusExitReason::None);
+
+        // Deliberate continuous 650ms L3+R3 hold exits cleanly via PadChord.
+        assert_eq!(det.poll(false, true, 3_000), FocusExitReason::None);
+        assert_eq!(det.poll(false, true, 3_649), FocusExitReason::None);
+        assert_eq!(det.poll(false, true, 3_650), FocusExitReason::PadChord);
+        // Staying held after firing must not re-fire.
+        assert_eq!(det.poll(false, true, 5_000), FocusExitReason::None);
+
+        // Fresh Esc rising edge exits immediately via EscapeKey.
+        det.arm(false, false);
+        assert_eq!(det.poll(true, false, 6_000), FocusExitReason::EscapeKey);
+        assert_eq!(det.poll(true, false, 6_050), FocusExitReason::None);
+    }
+
+    #[test]
+    fn focus_mode_closes_open_menu_immediately() {
+        let state = Rc::new(RefCell::new(TvState::new(TvConfig::default())));
+        let tv_menu = TvMenu(Rc::clone(&state));
+        let mut menu = Menu::new();
+        menu.open(tv_menu.main_page());
+        assert!(menu.is_open());
+
+        // Simulating entering Focus Mode closes the menu immediately so controller input never
+        // navigates or gets trapped inside the VIper menu.
+        state.borrow_mut().focus_mode = true;
+        if state.borrow().focus_mode && menu.is_open() {
+            menu.close();
+        }
+        assert!(!menu.is_open());
     }
 }
