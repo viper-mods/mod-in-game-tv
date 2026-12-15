@@ -1,14 +1,24 @@
 //! Live desktop & emulator window capture (PCSX2, RetroArch, PPSSPP, Dolphin, RPCS3, VLC,
 //! browsers, or any visible Windows application).
 //!
-//! Uses 100% dynamic PEB-resolved Win32 APIs (`kernel32.dll`, `user32.dll`, `gdi32.dll`) so the
-//! compiled DLL keeps a strictly empty PE import table (`imports = 0`). Frame capture runs on a
-//! dedicated background thread using `PrintWindow(PW_RENDERFULLCONTENT)` with `BitBlt` fallback
-//! and `StretchBlt(HALFTONE)` scaling into a double-buffered BGRA staging slot — the game thread
-//! never blocks on GDI or compositor calls.
+//! Uses 100% dynamic PEB-resolved Win32 APIs (`kernel32.dll`, `user32.dll`, `gdi32.dll`, optional
+//! `dwmapi.dll`) so the compiled DLL keeps a strictly empty PE import table (`imports = 0`).
+//!
+//! **Zero-Stall Architecture (`v0.1.2+`)**:
+//! - **ALL** Win32 window enumeration (`EnumWindows`), responsiveness checks (`SendMessageTimeoutW`),
+//!   and frame capture (`PrintWindow(PW_RENDERFULLCONTENT)` / `BitBlt` / `StretchBlt`) run on a
+//!   dedicated background OS worker thread — the game script thread **NEVER** calls a blocking Win32
+//!   window or GDI API and **NEVER** acquires a blocking mutex.
+//! - Completed frames and scanned window lists transfer to the game thread through wait-free SPSC
+//!   atomic triple-buffers (`TripleBuf<T>`).
+//! - Desktop gadgets / widgets (`WS_EX_TOOLWINDOW`, `WS_EX_NOACTIVATE`, cloaked DWM windows,
+//!   windows smaller than `320x240`, sidebar/CPU meters like `'All CPU Meter'`) are filtered out
+//!   and auto-pick only attaches to genuine emulators, media players, or browsers.
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 /// High-level category for prioritising emulators and media players at the top of the window list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +73,86 @@ pub struct CapturedFrame {
     pub height: u32,
     pub seq: u64,
     pub bgra: Vec<u8>,
+}
+
+/// Wait-free single-producer / single-consumer atomic triple-buffer.
+///
+/// The background worker exclusively owns `writer_idx`; the game thread exclusively owns
+/// `reader_idx`. Neither thread ever blocks or spins waiting for the other.
+pub struct TripleBuf<T> {
+    slots: [UnsafeCell<T>; 3],
+    /// Low 2 bits = middle slot index (`0..=2`), bit 2 (`0x4`) = fresh unread value present.
+    middle: AtomicU32,
+    writer_idx: UnsafeCell<usize>,
+    reader_idx: UnsafeCell<usize>,
+}
+
+// SAFETY: `publish` is called exclusively by the single producer thread; `take_latest` is called
+// exclusively by the single consumer thread; `middle` synchronizes slot ownership via `AcqRel`.
+unsafe impl<T: Send> Sync for TripleBuf<T> {}
+unsafe impl<T: Send> Send for TripleBuf<T> {}
+
+impl<T: Default> TripleBuf<T> {
+    pub fn new() -> Self {
+        Self {
+            slots: [
+                UnsafeCell::new(T::default()),
+                UnsafeCell::new(T::default()),
+                UnsafeCell::new(T::default()),
+            ],
+            middle: AtomicU32::new(1), // slot 0 = writer, slot 1 = middle, slot 2 = reader
+            writer_idx: UnsafeCell::new(0),
+            reader_idx: UnsafeCell::new(2),
+        }
+    }
+
+    /// Producer-only: mutates the private write slot in place and publishes it atomically.
+    pub unsafe fn publish_with(&self, f: impl FnOnce(&mut T)) {
+        let wi = *self.writer_idx.get();
+        f(&mut *self.slots[wi].get());
+        let prev = self.middle.swap((wi as u32) | 4, Ordering::AcqRel);
+        *self.writer_idx.get() = (prev & 3) as usize;
+    }
+
+    /// Consumer-only: returns `Some(&T)` if a fresh value was published since the last call.
+    /// Wait-free (one atomic load + swap; never blocks).
+    pub unsafe fn read_latest(&self) -> Option<&T> {
+        let cur = self.middle.load(Ordering::Acquire);
+        if (cur & 4) == 0 {
+            return None;
+        }
+        let ri = *self.reader_idx.get();
+        let prev = self.middle.swap(ri as u32, Ordering::AcqRel);
+        let next_ri = (prev & 3) as usize;
+        *self.reader_idx.get() = next_ri;
+        Some(&*self.slots[next_ri].get())
+    }
+}
+
+/// Win32 extended window styles for tool/widget/gadget windows that must be ignored.
+pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+
+/// Minimum client dimensions (`320x240`) required for a real capturable window (rejects desktop
+/// sidebar gadgets like `'All CPU Meter'` `160x310`, tiny HUD tickers, and system strips).
+pub const MIN_CAPTURABLE_WIDTH: i32 = 320;
+pub const MIN_CAPTURABLE_HEIGHT: i32 = 240;
+
+/// Pure geometry & style filter: returns `true` only for real non-gadget, non-cloaked app windows.
+pub fn is_capturable_window_geom(
+    width: i32,
+    height: i32,
+    ex_style: u32,
+    cloaked: u32,
+    iconic: bool,
+) -> bool {
+    if cloaked != 0 || iconic {
+        return false;
+    }
+    if (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0 {
+        return false;
+    }
+    width >= MIN_CAPTURABLE_WIDTH && height >= MIN_CAPTURABLE_HEIGHT
 }
 
 const EMULATOR_PATTERNS: &[&str] = &[
@@ -140,6 +230,7 @@ const IGNORE_TITLE_EXACT: &[&str] = &[
     "msctfime ui",
     "default ime",
     "settings",
+    "sidebar",
 ];
 
 const IGNORE_TITLE_CONTAINS: &[&str] = &[
@@ -149,6 +240,14 @@ const IGNORE_TITLE_CONTAINS: &[&str] = &[
     "victory",
     "nvidia geforce overlay",
     "amd software",
+    "all cpu meter",
+    "cpu meter",
+    "gpu meter",
+    "network meter",
+    "drives meter",
+    "rainmeter",
+    "desktop gadget",
+    "8gadgetpack",
 ];
 
 const IGNORE_CLASSES: &[&str] = &[
@@ -158,6 +257,10 @@ const IGNORE_CLASSES: &[&str] = &[
     "shell_secondarytraywnd",
     "windows.ui.core.corewindow",
     "dv2controlhost",
+    "basicwindow",
+    "sidebars_appbar",
+    "rainmetermeterwindow",
+    "applicationframewindow",
 ];
 
 /// Classifies a window title/class and computes a priority score (`None` if it should be hidden).
@@ -217,7 +320,11 @@ pub fn rank_windows(mut entries: Vec<WindowEntry>, filter: &str) -> Vec<WindowEn
     entries
 }
 
-/// Finds the best window matching `filter` (or highest-priority emulator/media window if filter is empty).
+/// Finds the best window matching `filter`.
+///
+/// When `filter` is empty, **only** auto-picks genuine Emulators, Media Players, or Browsers
+/// (`category != WindowCategory::Other`) — never random desktop utilities or widgets!
+/// Users can still select any `[APP]` window manually in the menu or via `window_filter`.
 pub fn pick_best_window<'a>(entries: &'a [WindowEntry], filter: &str) -> Option<&'a WindowEntry> {
     let fl = filter.trim().to_ascii_lowercase();
     if !fl.is_empty() {
@@ -226,15 +333,17 @@ pub fn pick_best_window<'a>(entries: &'a [WindowEntry], filter: &str) -> Option<
                 || e.class_name.to_ascii_lowercase().contains(&fl)
         })
     } else {
-        entries.first()
+        entries
+            .iter()
+            .find(|e| e.category != WindowCategory::Other)
     }
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 mod win_impl {
     use super::*;
-    use alloc::boxed::Box;
     use alloc::string::ToString;
+    use alloc::sync::Arc;
     use alloc::vec;
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -254,7 +363,12 @@ mod win_impl {
     const HALFTONE: i32 = 4;
     const DIB_RGB_COLORS: u32 = 0;
     const BI_RGB: u32 = 0;
-    const INFINITE_WAIT: u32 = 1500;
+    const GWL_EXSTYLE: i32 = -20;
+    const DWMWA_CLOAKED: u32 = 14;
+    const WM_NULL: u32 = 0x0000;
+    const SMTO_ABORTIFHUNG: u32 = 0x0002;
+    const RESPONSIVE_TIMEOUT_MS: u32 = 50;
+    const STOP_WAIT_MS: u32 = 200;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -306,13 +420,20 @@ mod win_impl {
         is_window: unsafe extern "system" fn(Hwnd) -> i32,
         is_window_visible: unsafe extern "system" fn(Hwnd) -> i32,
         is_iconic: unsafe extern "system" fn(Hwnd) -> i32,
+        get_window_long_ptr_w: Option<unsafe extern "system" fn(Hwnd, i32) -> isize>,
         get_window_text_w: unsafe extern "system" fn(Hwnd, *mut u16, i32) -> i32,
         get_class_name_w: unsafe extern "system" fn(Hwnd, *mut u16, i32) -> i32,
         get_client_rect: unsafe extern "system" fn(Hwnd, *mut Rect) -> i32,
         get_window_thread_process_id: unsafe extern "system" fn(Hwnd, *mut u32) -> u32,
+        send_message_timeout_w: Option<
+            unsafe extern "system" fn(Hwnd, u32, usize, isize, u32, u32, *mut usize) -> usize,
+        >,
         print_window: unsafe extern "system" fn(Hwnd, Hdc, u32) -> i32,
         get_dc: unsafe extern "system" fn(Hwnd) -> Hdc,
         release_dc: unsafe extern "system" fn(Hwnd, Hdc) -> i32,
+        // optional dwmapi
+        dwm_get_window_attribute:
+            Option<unsafe extern "system" fn(Hwnd, u32, *mut c_void, u32) -> i32>,
         // gdi32
         create_compatible_dc: unsafe extern "system" fn(Hdc) -> Hdc,
         delete_dc: unsafe extern "system" fn(Hdc) -> i32,
@@ -363,6 +484,8 @@ mod win_impl {
             let k32 = ensure_module("kernel32.dll", b"kernel32.dll\0")?;
             let u32_mod = ensure_module("user32.dll", b"user32.dll\0")?;
             let g32 = ensure_module("gdi32.dll", b"gdi32.dll\0")?;
+            let dwm = win32::find_module("dwmapi.dll")
+                .or_else(|| ensure_module("dwmapi.dll", b"dwmapi.dll\0"));
             Some(CaptureApis {
                 create_thread: resolve_fn(k32, "CreateThread")?,
                 wait_for_single_object: resolve_fn(k32, "WaitForSingleObject")?,
@@ -372,13 +495,17 @@ mod win_impl {
                 is_window: resolve_fn(u32_mod, "IsWindow")?,
                 is_window_visible: resolve_fn(u32_mod, "IsWindowVisible")?,
                 is_iconic: resolve_fn(u32_mod, "IsIconic")?,
+                get_window_long_ptr_w: resolve_fn(u32_mod, "GetWindowLongPtrW"),
                 get_window_text_w: resolve_fn(u32_mod, "GetWindowTextW")?,
                 get_class_name_w: resolve_fn(u32_mod, "GetClassNameW")?,
                 get_client_rect: resolve_fn(u32_mod, "GetClientRect")?,
                 get_window_thread_process_id: resolve_fn(u32_mod, "GetWindowThreadProcessId")?,
+                send_message_timeout_w: resolve_fn(u32_mod, "SendMessageTimeoutW"),
                 print_window: resolve_fn(u32_mod, "PrintWindow")?,
                 get_dc: resolve_fn(u32_mod, "GetDC")?,
                 release_dc: resolve_fn(u32_mod, "ReleaseDC")?,
+                dwm_get_window_attribute: dwm
+                    .and_then(|m| resolve_fn(m, "DwmGetWindowAttribute")),
                 create_compatible_dc: resolve_fn(g32, "CreateCompatibleDC")?,
                 delete_dc: resolve_fn(g32, "DeleteDC")?,
                 create_compatible_bitmap: resolve_fn(g32, "CreateCompatibleBitmap")?,
@@ -411,16 +538,31 @@ mod win_impl {
         if pid != 0 && pid == ctx.self_pid {
             return 1;
         }
-        // Require a non-trivial client area (unless minimized, which we still allow listing).
         let iconic = (ctx.apis.is_iconic)(hwnd) != 0;
-        let mut rect = Rect::default();
-        if !iconic && (ctx.apis.get_client_rect)(hwnd, &mut rect) != 0 {
-            let cw = rect.right - rect.left;
-            let ch = rect.bottom - rect.top;
-            if cw < 120 || ch < 80 {
-                return 1;
-            }
+        let ex_style = ctx
+            .apis
+            .get_window_long_ptr_w
+            .map(|f| f(hwnd, GWL_EXSTYLE) as u32)
+            .unwrap_or(0);
+        let mut cloaked: u32 = 0;
+        if let Some(dwm_attr) = ctx.apis.dwm_get_window_attribute {
+            let _ = dwm_attr(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut c_void,
+                core::mem::size_of::<u32>() as u32,
+            );
         }
+        let mut rect = Rect::default();
+        if (ctx.apis.get_client_rect)(hwnd, &mut rect) == 0 {
+            return 1;
+        }
+        let cw = rect.right - rect.left;
+        let ch = rect.bottom - rect.top;
+        if !is_capturable_window_geom(cw, ch, ex_style, cloaked, iconic) {
+            return 1;
+        }
+
         let mut tbuf = [0u16; 256];
         let tlen = (ctx.apis.get_window_text_w)(hwnd, tbuf.as_mut_ptr(), tbuf.len() as i32);
         if tlen <= 0 {
@@ -450,12 +592,9 @@ mod win_impl {
         1
     }
 
-    pub fn list_windows(filter: &str) -> Vec<WindowEntry> {
-        let Some(apis) = resolve_apis() else {
-            return Vec::new();
-        };
+    fn scan_windows_on_worker(apis: &CaptureApis, filter: &str) -> Vec<WindowEntry> {
         let mut ctx = EnumCtx {
-            apis: &apis,
+            apis,
             self_pid: win32::current_process_id(),
             out: Vec::new(),
         };
@@ -465,35 +604,131 @@ mod win_impl {
         rank_windows(ctx.out, filter)
     }
 
+    /// Probes whether `hwnd` responds to messages within `RESPONSIVE_TIMEOUT_MS` (50 ms) so
+    /// `PrintWindow` never hangs even the background worker thread on a stalled window.
+    unsafe fn window_is_responsive(apis: &CaptureApis, hwnd: Hwnd) -> bool {
+        let Some(smt) = apis.send_message_timeout_w else {
+            return true;
+        };
+        let mut res = 0usize;
+        smt(
+            hwnd,
+            WM_NULL,
+            0,
+            0,
+            SMTO_ABORTIFHUNG,
+            RESPONSIVE_TIMEOUT_MS,
+            &mut res,
+        ) != 0
+    }
+
     struct SharedState {
         apis: CaptureApis,
         stop: AtomicBool,
+        paused: AtomicBool,
+        scan_requested: AtomicBool,
         target_hwnd: AtomicUsize,
         target_w: AtomicU32,
         target_h: AtomicU32,
         target_fps: AtomicU32,
         target_alive: AtomicBool,
         seq: AtomicU64,
-        latest: Mutex<CapturedFrame>,
+        filter: Mutex<String>,
+        frames: TripleBuf<CapturedFrame>,
+        windows_out: TripleBuf<Vec<WindowEntry>>,
     }
 
-    /// Background window capture thread controller.
+    // SAFETY: `SharedState` fields are atomics, `Mutex<String>`, wait-free `TripleBuf`, or pure function pointers.
+    unsafe impl Send for SharedState {}
+    unsafe impl Sync for SharedState {}
+
+    /// Background window scanner & frame capturer. All Win32 calls happen strictly off-thread.
     pub struct WindowCapturer {
-        shared: *mut SharedState,
+        shared: Option<Arc<SharedState>>,
         thread: Handle,
         active_title: String,
     }
 
-    // SAFETY: only accessed from the game thread via `&mut self`; `shared` uses atomics & `Mutex`.
+    // SAFETY: only accessed from the game thread via `&mut self`.
     unsafe impl Send for WindowCapturer {}
 
     impl WindowCapturer {
         pub fn new() -> Self {
             Self {
-                shared: core::ptr::null_mut(),
+                shared: None,
                 thread: core::ptr::null_mut(),
                 active_title: String::new(),
             }
+        }
+
+        /// Lazily spawns the persistent background OS worker thread (non-blocking).
+        fn ensure_worker(&mut self) -> bool {
+            if self.shared.is_some() {
+                return true;
+            }
+            let Some(apis) = resolve_apis() else {
+                return false;
+            };
+            let create_thread = apis.create_thread;
+            let shared = Arc::new(SharedState {
+                apis,
+                stop: AtomicBool::new(false),
+                paused: AtomicBool::new(true),
+                scan_requested: AtomicBool::new(false),
+                target_hwnd: AtomicUsize::new(0),
+                target_w: AtomicU32::new(960),
+                target_h: AtomicU32::new(540),
+                target_fps: AtomicU32::new(30),
+                target_alive: AtomicBool::new(false),
+                seq: AtomicU64::new(0),
+                filter: Mutex::new(String::new()),
+                frames: TripleBuf::new(),
+                windows_out: TripleBuf::new(),
+            });
+            let worker_arg = Arc::into_raw(Arc::clone(&shared)) as *mut c_void;
+            let h = unsafe {
+                create_thread(
+                    core::ptr::null_mut(),
+                    0,
+                    capture_thread_main,
+                    worker_arg,
+                    0,
+                    core::ptr::null_mut(),
+                )
+            };
+            if h.is_null() {
+                unsafe {
+                    drop(Arc::from_raw(worker_arg as *const SharedState));
+                }
+                return false;
+            }
+            self.shared = Some(shared);
+            self.thread = h;
+            true
+        }
+
+        /// Requests an asynchronous off-thread `EnumWindows` scan (0 µs on the game thread!).
+        pub fn request_window_scan(&mut self, filter: &str) -> bool {
+            if !self.ensure_worker() {
+                return false;
+            }
+            if let Some(s) = self.shared.as_ref() {
+                // `filter` is only locked briefly by worker when `scan_requested` flips; fast copy.
+                let mut f = s.filter.lock();
+                f.clear();
+                f.push_str(filter);
+                drop(f);
+                s.scan_requested.store(true, Ordering::Release);
+                true
+            } else {
+                false
+            }
+        }
+
+        /// Wait-free poll for the latest async window scan result from the background worker.
+        pub fn poll_windows(&mut self) -> Option<Vec<WindowEntry>> {
+            let s = self.shared.as_ref()?;
+            unsafe { s.windows_out.read_latest().cloned() }
         }
 
         pub fn start(
@@ -504,97 +739,70 @@ mod win_impl {
             height: u32,
             fps: u32,
         ) -> bool {
+            if !self.ensure_worker() {
+                return false;
+            }
             self.active_title = title.to_string();
             let fps = fps.clamp(5, 60);
             let width = width.clamp(160, 1280);
             let height = height.clamp(90, 720);
-
-            if !self.shared.is_null() {
-                unsafe {
-                    let s = &*self.shared;
-                    s.target_hwnd.store(hwnd, Ordering::Release);
-                    s.target_w.store(width, Ordering::Release);
-                    s.target_h.store(height, Ordering::Release);
-                    s.target_fps.store(fps, Ordering::Release);
-                    s.target_alive.store(true, Ordering::Release);
-                }
-                return true;
+            if let Some(s) = self.shared.as_ref() {
+                s.target_hwnd.store(hwnd, Ordering::Release);
+                s.target_w.store(width, Ordering::Release);
+                s.target_h.store(height, Ordering::Release);
+                s.target_fps.store(fps, Ordering::Release);
+                s.target_alive.store(true, Ordering::Release);
+                s.paused.store(false, Ordering::Release);
+                true
+            } else {
+                false
             }
+        }
 
-            let Some(apis) = resolve_apis() else {
-                return false;
-            };
-            let create_thread = apis.create_thread;
-            let shared = Box::into_raw(Box::new(SharedState {
-                apis,
-                stop: AtomicBool::new(false),
-                target_hwnd: AtomicUsize::new(hwnd),
-                target_w: AtomicU32::new(width),
-                target_h: AtomicU32::new(height),
-                target_fps: AtomicU32::new(fps),
-                target_alive: AtomicBool::new(true),
-                seq: AtomicU64::new(0),
-                latest: Mutex::new(CapturedFrame::default()),
-            }));
-            let h = unsafe {
-                create_thread(
-                    core::ptr::null_mut(),
-                    0,
-                    capture_thread_main,
-                    shared as *mut c_void,
-                    0,
-                    core::ptr::null_mut(),
-                )
-            };
-            if h.is_null() {
-                unsafe {
-                    drop(Box::from_raw(shared));
-                }
-                return false;
+        /// Pauses capture without tearing down the worker thread (zero CPU/GDI while idle).
+        pub fn set_paused(&mut self, paused: bool) {
+            if let Some(s) = self.shared.as_ref() {
+                s.paused.store(paused, Ordering::Release);
             }
-            self.shared = shared;
-            self.thread = h;
-            true
         }
 
         pub fn update_params(&mut self, width: u32, height: u32, fps: u32) {
-            if !self.shared.is_null() {
-                unsafe {
-                    let s = &*self.shared;
-                    s.target_w.store(width.clamp(160, 1280), Ordering::Release);
-                    s.target_h.store(height.clamp(90, 720), Ordering::Release);
-                    s.target_fps.store(fps.clamp(5, 60), Ordering::Release);
-                }
+            if let Some(s) = self.shared.as_ref() {
+                s.target_w.store(width.clamp(160, 1280), Ordering::Release);
+                s.target_h.store(height.clamp(90, 720), Ordering::Release);
+                s.target_fps.store(fps.clamp(5, 60), Ordering::Release);
             }
         }
 
+        /// Stops capture & tears down the worker thread cleanly (bounded wait, Arc-safe).
         pub fn stop(&mut self) {
-            if self.shared.is_null() {
+            let Some(s) = self.shared.take() else {
                 return;
-            }
-            unsafe {
-                let s = &*self.shared;
-                s.stop.store(true, Ordering::Release);
-                if !self.thread.is_null() {
-                    (s.apis.wait_for_single_object)(self.thread, INFINITE_WAIT);
+            };
+            s.paused.store(true, Ordering::Release);
+            s.target_hwnd.store(0, Ordering::Release);
+            s.stop.store(true, Ordering::Release);
+            if !self.thread.is_null() {
+                unsafe {
+                    (s.apis.wait_for_single_object)(self.thread, STOP_WAIT_MS);
                     (s.apis.close_handle)(self.thread);
-                    self.thread = core::ptr::null_mut();
                 }
-                drop(Box::from_raw(self.shared));
-                self.shared = core::ptr::null_mut();
+                self.thread = core::ptr::null_mut();
             }
+            self.active_title.clear();
         }
 
-        pub fn is_running(&self) -> bool {
-            !self.shared.is_null()
+        pub fn is_capturing(&self) -> bool {
+            self.shared.as_ref().is_some_and(|s| {
+                s.target_hwnd.load(Ordering::Acquire) != 0 && !s.paused.load(Ordering::Acquire)
+            })
         }
 
         pub fn target_hwnd(&self) -> usize {
-            if self.shared.is_null() {
-                0
-            } else {
-                unsafe { (*self.shared).target_hwnd.load(Ordering::Acquire) }
-            }
+            self.shared
+                .as_ref()
+                .map(|s| s.target_hwnd.load(Ordering::Acquire))
+                .unwrap_or(0)
         }
 
         pub fn target_title(&self) -> &str {
@@ -602,32 +810,32 @@ mod win_impl {
         }
 
         pub fn target_alive(&self) -> bool {
-            if self.shared.is_null() {
-                false
-            } else {
-                unsafe { (*self.shared).target_alive.load(Ordering::Acquire) }
-            }
+            self.shared
+                .as_ref()
+                .is_some_and(|s| s.target_alive.load(Ordering::Acquire))
         }
 
-        /// Copies the newest captured BGRA frame into `out` if `seq > last_seq`.
+        /// Wait-free atomic swap: copies the newest captured BGRA frame into `out` if `seq > last_seq`.
+        /// Never blocks the game thread!
         pub fn poll_frame(&mut self, last_seq: u64, out: &mut CapturedFrame) -> bool {
-            if self.shared.is_null() {
+            let Some(s) = self.shared.as_ref() else {
                 return false;
-            }
-            let s = unsafe { &*self.shared };
+            };
             let seq = s.seq.load(Ordering::Acquire);
             if seq == 0 || seq == last_seq {
                 return false;
             }
-            let guard = s.latest.lock();
-            if guard.seq == 0 || guard.seq == last_seq || guard.bgra.is_empty() {
+            let Some(src) = (unsafe { s.frames.read_latest() }) else {
+                return false;
+            };
+            if src.seq == 0 || src.seq == last_seq || src.bgra.is_empty() {
                 return false;
             }
-            out.width = guard.width;
-            out.height = guard.height;
-            out.seq = guard.seq;
+            out.width = src.width;
+            out.height = src.height;
+            out.seq = src.seq;
             out.bgra.clear();
-            out.bgra.extend_from_slice(&guard.bgra);
+            out.bgra.extend_from_slice(&src.bgra);
             true
         }
     }
@@ -639,7 +847,8 @@ mod win_impl {
     }
 
     unsafe extern "system" fn capture_thread_main(param: *mut c_void) -> u32 {
-        let s = &*(param as *const SharedState);
+        // Reclaim our Arc clone so `SharedState` stays valid until this thread exits cleanly.
+        let s = Arc::from_raw(param as *const SharedState);
         let apis = &s.apis;
 
         let mut dst_dc: Hdc = core::ptr::null_mut();
@@ -653,16 +862,32 @@ mod win_impl {
         let mut src_w = 0i32;
         let mut src_h = 0i32;
 
-        let mut staging: Vec<u8> = Vec::new();
         let mut seq = 0u64;
 
         while !s.stop.load(Ordering::Acquire) {
+            // 1. Handle any pending off-thread EnumWindows scan request first.
+            if s.scan_requested.swap(false, Ordering::AcqRel) {
+                let fl = s.filter.lock().clone();
+                let found = scan_windows_on_worker(apis, &fl);
+                s.windows_out.publish_with(|slot| *slot = found);
+            }
+
+            // 2. Stay completely idle when paused or when no target HWND is attached.
+            if s.paused.load(Ordering::Acquire) {
+                (apis.sleep)(40);
+                continue;
+            }
             let hwnd = s.target_hwnd.load(Ordering::Acquire) as Hwnd;
+            if hwnd.is_null() {
+                (apis.sleep)(40);
+                continue;
+            }
+
             let fps = s.target_fps.load(Ordering::Acquire).clamp(5, 60);
             let frame_ms = (1000 / fps).max(12);
             let t0 = sys::now_ms();
 
-            if hwnd.is_null() || (apis.is_window)(hwnd) == 0 {
+            if (apis.is_window)(hwnd) == 0 {
                 s.target_alive.store(false, Ordering::Release);
                 (apis.sleep)(120);
                 continue;
@@ -765,10 +990,12 @@ mod win_impl {
 
             let mut captured = false;
             if !src_dc.is_null() && !src_bmp.is_null() {
-                // PW_RENDERFULLCONTENT (2) captures Direct3D/Vulkan/OpenGL/Chromium/PCSX2 surfaces.
-                if (apis.print_window)(hwnd, src_dc, PW_RENDERFULLCONTENT) != 0 {
+                // Probe responsiveness (50 ms timeout) BEFORE calling PrintWindow so hung/gadget
+                // windows can never block even this background thread!
+                let responsive = window_is_responsive(apis, hwnd);
+                if responsive && (apis.print_window)(hwnd, src_dc, PW_RENDERFULLCONTENT) != 0 {
                     captured = true;
-                } else if (apis.print_window)(hwnd, src_dc, 0) != 0 {
+                } else if responsive && (apis.print_window)(hwnd, src_dc, 0) != 0 {
                     captured = true;
                 } else {
                     let wnd_dc = (apis.get_dc)(hwnd);
@@ -780,7 +1007,17 @@ mod win_impl {
 
                 if captured {
                     if cw as u32 == dst_w && ch as u32 == dst_h {
-                        (apis.bit_blt)(dst_dc, 0, 0, dst_w as i32, dst_h as i32, src_dc, 0, 0, SRCCOPY);
+                        (apis.bit_blt)(
+                            dst_dc,
+                            0,
+                            0,
+                            dst_w as i32,
+                            dst_h as i32,
+                            src_dc,
+                            0,
+                            0,
+                            SRCCOPY,
+                        );
                     } else {
                         (apis.stretch_blt)(
                             dst_dc,
@@ -797,19 +1034,16 @@ mod win_impl {
                         );
                     }
                     let byte_len = (dst_w as usize) * (dst_h as usize) * 4;
-                    if staging.len() != byte_len {
-                        staging = vec![0u8; byte_len];
-                    }
-                    core::ptr::copy_nonoverlapping(dst_bits, staging.as_mut_ptr(), byte_len);
-
                     seq = seq.wrapping_add(1).max(1);
-                    {
-                        let mut guard = s.latest.lock();
-                        guard.width = dst_w;
-                        guard.height = dst_h;
-                        guard.seq = seq;
-                        core::mem::swap(&mut guard.bgra, &mut staging);
-                    }
+                    s.frames.publish_with(|slot| {
+                        if slot.bgra.len() != byte_len {
+                            slot.bgra = vec![0u8; byte_len];
+                        }
+                        core::ptr::copy_nonoverlapping(dst_bits, slot.bgra.as_mut_ptr(), byte_len);
+                        slot.width = dst_w;
+                        slot.height = dst_h;
+                        slot.seq = seq;
+                    });
                     s.seq.store(seq, Ordering::Release);
                 }
             }
@@ -840,10 +1074,6 @@ mod win_impl {
     use super::*;
     use alloc::string::ToString;
 
-    pub fn list_windows(_filter: &str) -> Vec<WindowEntry> {
-        Vec::new()
-    }
-
     pub struct WindowCapturer {
         active_title: String,
     }
@@ -855,14 +1085,25 @@ mod win_impl {
             }
         }
 
+        pub fn request_window_scan(&mut self, _filter: &str) -> bool {
+            false
+        }
+
+        pub fn poll_windows(&mut self) -> Option<Vec<WindowEntry>> {
+            None
+        }
+
         pub fn start(&mut self, _hwnd: usize, title: &str, _w: u32, _h: u32, _fps: u32) -> bool {
             self.active_title = title.to_string();
             false
         }
 
+        pub fn set_paused(&mut self, _paused: bool) {}
         pub fn update_params(&mut self, _w: u32, _h: u32, _fps: u32) {}
-        pub fn stop(&mut self) {}
-        pub fn is_running(&self) -> bool {
+        pub fn stop(&mut self) {
+            self.active_title.clear();
+        }
+        pub fn is_capturing(&self) -> bool {
             false
         }
         pub fn target_hwnd(&self) -> usize {
@@ -880,7 +1121,7 @@ mod win_impl {
     }
 }
 
-pub use win_impl::{list_windows, WindowCapturer};
+pub use win_impl::WindowCapturer;
 
 /// Computes scaled capture dimensions preserving aspect ratio within `(max_w, max_h)`.
 pub fn fit_capture_dims(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {

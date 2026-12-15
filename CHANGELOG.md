@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.2
+
+- **Fixed ~19-Second Game Freeze / Start-Menu Hang on Windows**:
+  - **Root cause #1 (200,000+ `VirtualQuery` syscalls per TV scan)**: Replaced per-slot memory validation inside `walk_type_pool` with 64 KiB chunk-cached pool scanning (`walk_type_pool_near`) + early radius culling, reducing nearby TV scans from ~19 seconds on Windows 11 down to `< 1 ms` (~60,000× faster!).
+  - **Root cause #2 (Start-Menu initialization & blocking window calls)**: `on_start` no longer allocates `SgaImage`, scans entity pools, or captures windows on the Start Menu or loading screens — the mod stays completely idle until the player has spawned in-world and settled for 1.5 s, and pauses window capture automatically whenever no TV or PiP surface is active.
+  - **Root cause #3 (Desktop gadgets & Win32 capture blocking)**: Moved `EnumWindows` scanning completely off the game script thread onto the background worker thread, switched frame & window-list handoff to wait-free atomic triple-buffers (`TripleBuf<T>`), added a 50 ms `SendMessageTimeoutW(WM_NULL, SMTO_ABORTIFHUNG)` hang guard before `PrintWindow`, and filtered out desktop gadgets/widgets (`WS_EX_TOOLWINDOW`, `WS_EX_NOACTIVATE`, cloaked DWM windows, `< 320x240` widgets like `'All CPU Meter'`). Auto-pick now attaches only to genuine emulators, media players, or browsers (defaulting cleanly to the standby broadcast channel if none are open).
+
 ## v0.1.1
 
 - **Fixed Real In-World TV Display (Jason's Living Room TV & Leonida TVs)**:

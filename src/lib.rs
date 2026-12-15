@@ -28,7 +28,7 @@ use core::cell::RefCell;
 use viper::camera::Camera;
 use viper::controls;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
-use viper::{Flow, Game, Mod, Result};
+use viper::{Flow, Game, Mod, Result, Vec3};
 use viper_rt::math;
 use viper_rt::sys;
 use viper_rt::win32;
@@ -53,6 +53,24 @@ const PAGE_PICTURE: u32 = 5;
 
 const FPS_OPTIONS: &[u32] = &[15, 24, 30, 45, 60];
 const SLIDESHOW_OPTIONS: &[u32] = &[0, 5, 10, 20, 60];
+/// Require the player to have a valid in-world position for 1.5 s before auto-allocating GPU
+/// textures, scanning nearby TVs, or starting capture (never runs on Start Menu / loading screens).
+const IN_WORLD_SETTLE_MS: u64 = 1500;
+
+/// Pure check for whether a player coordinate represents a real spawned world position rather than
+/// the Start Menu / loading-screen zero origin.
+pub fn is_valid_world_pos(pos: Vec3) -> bool {
+    pos.is_finite()
+        && (pos.x.abs() + pos.y.abs()) > 10.0
+        && pos.z > -100.0
+        && pos.z < 2000.0
+}
+
+/// Pure settle-time gate: returns `true` once the player has remained in-world for at least
+/// `IN_WORLD_SETTLE_MS`.
+pub fn in_world_ready(first_seen_ms: Option<u64>, now_ms: u64) -> bool {
+    first_seen_ms.is_some_and(|t0| now_ms.saturating_sub(t0) >= IN_WORLD_SETTLE_MS)
+}
 
 /// Active video source for the TV.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,7 +274,10 @@ struct TvState {
     esc_was_down: bool,
     last_frame_ms: u64,
     last_scan_ms: u64,
+    last_alive_check_ms: u64,
     last_window_scan_ms: u64,
+    in_world_since_ms: Option<u64>,
+    first_scan_logged: bool,
     picture_dirty: bool,
     tick_started: bool,
     last_logged_model: u64,
@@ -286,7 +307,10 @@ impl TvState {
             esc_was_down: false,
             last_frame_ms: 0,
             last_scan_ms: 0,
+            last_alive_check_ms: 0,
             last_window_scan_ms: 0,
+            in_world_since_ms: None,
+            first_scan_logged: false,
             picture_dirty: true,
             tick_started: false,
             last_logged_model: 0,
@@ -317,19 +341,33 @@ impl TvState {
         let _ = store.save();
     }
 
+    fn is_in_world(g: &Game<'_>) -> bool {
+        g.player()
+            .ok()
+            .and_then(|p| p.position().ok())
+            .is_some_and(is_valid_world_pos)
+    }
+
     fn set_power(&mut self, g: &Game<'_>, on: bool) {
         self.cfg.enabled = on;
         self.cfg.save_to_settings(g);
         if on {
-            let _ = self.surface.ensure(self.cfg.resolution);
             self.picture_dirty = true;
-            if self.cfg.auto_lock && self.binding.is_none() {
-                let _ = self.auto_lock_best_nearby(g);
-            }
-            if self.cfg.source == TvSource::Capture {
-                self.auto_attach_window(sys::now_ms());
-            } else if self.cfg.source == TvSource::Media {
-                self.media.ensure_loaded(sys::now_ms());
+            // Only allocate GPU resources & scan if the player is actually spawned in-world.
+            if Self::is_in_world(g) {
+                let now = sys::now_ms();
+                if self.in_world_since_ms.is_none() {
+                    self.in_world_since_ms = Some(now.saturating_sub(IN_WORLD_SETTLE_MS));
+                }
+                let _ = self.surface.ensure(self.cfg.resolution);
+                if self.cfg.auto_lock && self.binding.is_none() {
+                    let _ = self.auto_lock_best_nearby(g);
+                }
+                if self.cfg.source == TvSource::Capture {
+                    self.request_window_scan_async(now);
+                } else if self.cfg.source == TvSource::Media {
+                    self.media.ensure_loaded(now);
+                }
             }
         } else {
             self.exit_focus(g);
@@ -358,6 +396,7 @@ impl TvState {
         };
         let cam = g.gameplay_camera();
         let cam_fwd = math::look_direction(cam.rotation);
+        let t0 = sys::now_ms();
         self.candidates = scan_nearby_tvs(
             pos,
             Some(cam.position),
@@ -365,6 +404,21 @@ impl TvState {
             22.0,
             self.cfg.include_buildings,
         );
+        let elapsed_ms = sys::now_ms().saturating_sub(t0);
+        if !self.first_scan_logged {
+            self.first_scan_logged = true;
+            viper::log!(
+                "in-game-tv: first nearby TV scan completed in {}ms ({} candidates)",
+                elapsed_ms,
+                self.candidates.len()
+            );
+        } else if elapsed_ms >= 50 {
+            viper::log!(
+                "in-game-tv: slow TV scan warning ({}ms, {} candidates)",
+                elapsed_ms,
+                self.candidates.len()
+            );
+        }
         self.cand_cursor = 0;
         self.candidates.len()
     }
@@ -485,35 +539,41 @@ impl TvState {
         }
     }
 
-    fn refresh_windows(&mut self) -> usize {
-        self.windows = capture::list_windows(&self.cfg.window_filter);
+    /// Queues an off-thread `EnumWindows` scan and absorbs any completed scan results (0 µs block).
+    fn request_window_scan_async(&mut self, now_ms: u64) -> usize {
+        if let Some(found) = self.capturer.poll_windows() {
+            self.windows = found;
+        }
+        self.last_window_scan_ms = now_ms;
+        let _ = self.capturer.request_window_scan(&self.cfg.window_filter);
         self.windows.len()
     }
 
     fn auto_attach_window(&mut self, now_ms: u64) -> bool {
-        if self.capturer.is_running() && self.capturer.target_alive() {
+        if let Some(found) = self.capturer.poll_windows() {
+            self.windows = found;
+        }
+        if self.capturer.is_capturing() && self.capturer.target_alive() {
             return true;
         }
-        if now_ms.saturating_sub(self.last_window_scan_ms) < 2000 && !self.windows.is_empty() {
-            return false;
+        if let Some(best) = capture::pick_best_window(&self.windows, &self.cfg.window_filter).cloned()
+        {
+            let (w, h) = self.cfg.resolution.dims();
+            self.last_capture_seq = 0;
+            let ok = self.capturer.start(best.hwnd, &best.title, w, h, self.cfg.fps);
+            if ok {
+                viper::log!(
+                    "in-game-tv: capturing window '{}' [{}]",
+                    best.title,
+                    best.category.tag()
+                );
+            }
+            return ok;
         }
-        self.last_window_scan_ms = now_ms;
-        self.refresh_windows();
-        let Some(best) = capture::pick_best_window(&self.windows, &self.cfg.window_filter).cloned()
-        else {
-            return false;
-        };
-        let (w, h) = self.cfg.resolution.dims();
-        self.last_capture_seq = 0;
-        let ok = self.capturer.start(best.hwnd, &best.title, w, h, self.cfg.fps);
-        if ok {
-            viper::log!(
-                "in-game-tv: capturing window '{}' [{}]",
-                best.title,
-                best.category.tag()
-            );
+        if now_ms.saturating_sub(self.last_window_scan_ms) >= 3500 {
+            self.request_window_scan_async(now_ms);
         }
-        ok
+        false
     }
 
     fn select_window(&mut self, entry: &WindowEntry) -> bool {
@@ -610,7 +670,26 @@ impl TvState {
             self.esc_was_down = esc;
         }
 
+        // Drain any completed background window-scan snapshot without blocking.
+        if let Some(found) = self.capturer.poll_windows() {
+            self.windows = found;
+        }
+
         if !self.cfg.enabled {
+            self.capturer.set_paused(true);
+            return;
+        }
+
+        // Never allocate GPU textures, scan entity pools, or capture desktop windows on the Start
+        // Menu / loading screens — wait until the player has cleanly spawned in-world.
+        if !Self::is_in_world(g) {
+            self.in_world_since_ms = None;
+            self.capturer.set_paused(true);
+            return;
+        }
+        let first_world = *self.in_world_since_ms.get_or_insert(now);
+        if !in_world_ready(Some(first_world), now) {
+            self.capturer.set_paused(true);
             return;
         }
 
@@ -627,19 +706,23 @@ impl TvState {
             }
         }
 
-        // Validate existing TV binding; auto-acquire or upgrade when a real TV streams in.
+        // Validate existing TV binding at ~4 Hz (and inside `update_image` on every swap);
+        // auto-acquire or upgrade when a real TV streams in.
         if let Some(b) = self.binding.as_ref() {
-            if !b.still_alive() {
-                let mh = b.candidate.model_hash;
-                viper::log!("in-game-tv: bound TV streamed out (model={:#x}), releasing", mh);
-                self.binding = None;
-                self.manual_lock = false;
-                self.last_logged_model = 0;
+            if now.saturating_sub(self.last_alive_check_ms) >= 250 {
+                self.last_alive_check_ms = now;
+                if !b.still_alive() {
+                    let mh = b.candidate.model_hash;
+                    viper::log!("in-game-tv: bound TV streamed out (model={:#x}), releasing", mh);
+                    self.binding = None;
+                    self.manual_lock = false;
+                    self.last_logged_model = 0;
+                }
             }
         }
         if self.cfg.auto_lock && !self.manual_lock {
             let need_scan = match self.binding.as_ref() {
-                None => now.saturating_sub(self.last_scan_ms) >= 1500,
+                None => now.saturating_sub(self.last_scan_ms) >= 3000,
                 Some(b) => {
                     let far = g
                         .player()
@@ -647,7 +730,7 @@ impl TvState {
                         .and_then(|p| p.position().ok())
                         .is_some_and(|p| p.distance(b.candidate.world_center) > 16.0);
                     (!b.candidate.is_confirmed_tv() || far)
-                        && now.saturating_sub(self.last_scan_ms) >= 2500
+                        && now.saturating_sub(self.last_scan_ms) >= 5000
                 }
             };
             if need_scan {
@@ -655,6 +738,14 @@ impl TvState {
                 let _ = self.auto_lock_best_nearby(g);
             }
         }
+
+        // Keep window capture idle/paused unless we actually have an active TV or PiP surface to draw to!
+        let has_display = self.binding.is_some() || self.cfg.pip != PipMode::Off;
+        if !has_display {
+            self.capturer.set_paused(true);
+            return;
+        }
+        self.capturer.set_paused(self.cfg.source != TvSource::Capture);
 
         // Frame pacing.
         let frame_interval_ms = (1000 / self.cfg.fps.clamp(5, 60)) as u64;
@@ -665,7 +756,7 @@ impl TvState {
         let mut uploaded = false;
         match self.cfg.source {
             TvSource::Capture => {
-                if !self.capturer.is_running() || !self.capturer.target_alive() {
+                if !self.capturer.is_capturing() || !self.capturer.target_alive() {
                     self.auto_attach_window(now);
                 }
                 let got_new = self
@@ -683,8 +774,8 @@ impl TvState {
                         stride,
                         self.cfg.blit_params(true),
                     );
-                } else if !self.capturer.is_running() && now.saturating_sub(self.last_frame_ms) >= 66 {
-                    // Stand-by live broadcast card when no matching desktop window is open yet.
+                } else if !self.capturer.is_capturing() && now.saturating_sub(self.last_frame_ms) >= 66 {
+                    // Stand-by live broadcast card when no matching emulator/media/browser window is open yet.
                     uploaded = self.upload_channel_frame(g);
                 }
             }
@@ -801,17 +892,16 @@ fn register(m: &mut Mod) {
     let st_start = Rc::clone(&state);
     m.on_start(move |g| {
         let cfg = TvConfig::load_from_settings(g);
-        let auto_on = cfg.enabled;
         let should_start_tick = {
             let mut s = st_start.borrow_mut();
             s.cfg = cfg;
+            s.picture_dirty = true;
             let start = !s.tick_started;
             s.tick_started = true;
             start
         };
-        if auto_on {
-            st_start.borrow_mut().set_power(g, true);
-        }
+        // Never allocate GPU resources, scan entity pools, or capture windows during on_start /
+        // Start Menu — tick() brings everything up lazily once the player has spawned in-world.
         if should_start_tick {
             let st_tick = Rc::clone(&st_start);
             g.every(16, move |g| {
@@ -908,7 +998,7 @@ impl TvMenu {
         };
         let src_detail = match s.cfg.source {
             TvSource::Capture => {
-                if s.capturer.is_running() && !s.capturer.target_title().is_empty() {
+                if s.capturer.is_capturing() && !s.capturer.target_title().is_empty() {
                     s.capturer.target_title().to_string()
                 } else {
                     "Pick Window".into()
@@ -1226,7 +1316,7 @@ impl MenuHandler for TvMenu {
                     self.refresh_current_page(menu);
                 }
                 (PAGE_MAIN, 5) => {
-                    self.0.borrow_mut().refresh_windows();
+                    self.0.borrow_mut().request_window_scan_async(sys::now_ms());
                     menu.push(self.capture_page());
                 }
                 (PAGE_MAIN, 6) => {
@@ -1250,8 +1340,8 @@ impl MenuHandler for TvMenu {
                     self.refresh_current_page(menu);
                 }
                 (PAGE_CAPTURE, 0) => {
-                    let n = self.0.borrow_mut().refresh_windows();
-                    let _ = g.notify(&format!("Found {n} capturable windows"));
+                    let n = self.0.borrow_mut().request_window_scan_async(sys::now_ms());
+                    let _ = g.notify(&format!("Scanning desktop windows ({n} listed)"));
                     self.refresh_current_page(menu);
                 }
                 (PAGE_CAPTURE, 1) => {
@@ -1508,8 +1598,10 @@ impl MenuHandler for TvMenu {
 mod tests {
     use super::*;
     use alloc::vec;
-    use viper::Vec3;
-    use capture::{classify_window, fit_capture_dims, pick_best_window, rank_windows, WindowCategory};
+    use capture::{
+        classify_window, fit_capture_dims, is_capturable_window_geom, pick_best_window,
+        rank_windows, TripleBuf, WindowCategory, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
     use gpu_tex::{blit_frame_rgba, compute_aspect_rects};
     use media::{classify_media_filename, decode_image_rgba8, downsample_if_needed, DecodedImage};
     use tv_target::{
@@ -1874,5 +1966,71 @@ mod tests {
             ShaderTarget::from_store_i32(ShaderTarget::Single(2).to_store_i32()),
             ShaderTarget::Single(2)
         );
+    }
+
+    #[test]
+    fn desktop_gadgets_and_small_toolwindows_are_filtered_out() {
+        // 'All CPU Meter' (160x310 sidebar gadget) must be rejected by BOTH title and geometry!
+        assert_eq!(classify_window("All CPU Meter", "BasicWindow"), None);
+        assert_eq!(classify_window("All CPU Meter", "SomeWidget"), None);
+        assert_eq!(classify_window("Rainmeter", "RainmeterMeterWindow"), None);
+        assert!(!is_capturable_window_geom(160, 310, 0, 0, false));
+        assert!(!is_capturable_window_geom(640, 480, WS_EX_TOOLWINDOW, 0, false));
+        assert!(!is_capturable_window_geom(640, 480, WS_EX_NOACTIVATE, 0, false));
+        assert!(!is_capturable_window_geom(640, 480, 0, 1, false)); // DWM cloaked
+        assert!(!is_capturable_window_geom(640, 480, 0, 0, true)); // minimized
+        assert!(is_capturable_window_geom(640, 480, 0, 0, false)); // real 640x480 window
+
+        // Auto-pick with empty filter refuses random [APP] windows and defaults to standby.
+        let only_other = vec![WindowEntry {
+            hwnd: 99,
+            title: "Notepad".into(),
+            class_name: "Notepad".into(),
+            category: WindowCategory::Other,
+            priority: 100,
+        }];
+        assert_eq!(pick_best_window(&only_other, ""), None);
+        // Explicit user filter still matches if requested.
+        assert_eq!(pick_best_window(&only_other, "notepad").unwrap().hwnd, 99);
+    }
+
+    #[test]
+    fn wait_free_triple_buf_delivers_latest_frame_without_blocking() {
+        let tb: TripleBuf<CapturedFrame> = TripleBuf::new();
+        // Empty initially.
+        assert!(unsafe { tb.read_latest() }.is_none());
+
+        // Producer publishes seq=1 then overwrites with seq=2 before consumer polls.
+        unsafe {
+            tb.publish_with(|f| {
+                f.width = 320;
+                f.height = 180;
+                f.seq = 1;
+                f.bgra = vec![10, 20, 30, 255];
+            });
+            tb.publish_with(|f| {
+                f.width = 640;
+                f.height = 360;
+                f.seq = 2;
+                f.bgra = vec![40, 50, 60, 255];
+            });
+        }
+        // Consumer atomically gets seq=2 (latest) and next poll sees None until a new publish.
+        let latest = unsafe { tb.read_latest() }.expect("latest frame");
+        assert_eq!((latest.width, latest.height, latest.seq), (640, 360, 2));
+        assert_eq!(&latest.bgra[..4], &[40, 50, 60, 255]);
+        assert!(unsafe { tb.read_latest() }.is_none());
+    }
+
+    #[test]
+    fn in_world_gate_blocks_start_menu_and_requires_settle() {
+        assert!(!is_valid_world_pos(Vec3::ZERO));
+        assert!(!is_valid_world_pos(Vec3::new(0.5, -0.5, 0.0)));
+        assert!(!is_valid_world_pos(Vec3::new(f32::NAN, 100.0, 5.0)));
+        assert!(is_valid_world_pos(Vec3::new(-2352.71, -5522.37, 7.02)));
+
+        assert!(!in_world_ready(None, 5000));
+        assert!(!in_world_ready(Some(4000), 5000)); // only 1.0s settled
+        assert!(in_world_ready(Some(4000), 5500)); // 1.5s settled -> ready
     }
 }
