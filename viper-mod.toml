@@ -1,0 +1,8 @@
+# What the VIper marketplace needs to know about this mod. The version is the one in Cargo.toml.
+id = "in-game-tv"
+dll = "viper_in_game_tv.dll"
+ui = "viper_in_game_tv.ui.html"
+name = "In-Game TV"
+description = "Watch and play anything on Jason's TV and in-world TVs across Leonida: live desktop & emulator capture (PCSX2, RetroArch, PPSSPP, Dolphin, RPCS3, Chrome/YouTube/Twitch/Plex/Jellyfin, VLC) with interactive controller pass-through Focus Mode, local PNG/JPEG media slideshow from mods/tv_media/, VSRF shared-memory video streaming (tv_surface.shm), built-in animated Leonida broadcast channels, selective screen-shader locking, safehouse TV teleports, Picture-in-Picture wall screen, CRT scanlines, and custom launcher settings UI."
+license = "GPL-3.0-or-later"
+abi = 2

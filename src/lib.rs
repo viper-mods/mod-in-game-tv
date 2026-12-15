@@ -1,0 +1,1678 @@
+//! **In-Game TV** — Stream emulators (PCSX2, RetroArch, PPSSPP, Dolphin, RPCS3), desktop windows,
+//! local media slideshows (`mods/tv_media/`), VSRF shared-memory video streams (`tv_surface.shm`),
+//! and live animated Leonida broadcast channels directly onto Jason's TV and in-world TVs across
+//! Leonida.
+//!
+//! Uses GTA VI 1.0.2.1's native double-buffered RAGE9 `SgaImage` pipeline (`SgaImage_Create` +
+//! `SGA_IMAGE_MAP` / `SGA_IMAGE_UNMAP`) with zero vtable hooks, zero `VirtualProtect`, zero static
+//! Win32 imports (`imports = 0`), and clean vanilla restoration on disable or unload.
+
+#![no_std]
+
+extern crate alloc;
+
+pub mod capture;
+pub mod channels;
+pub mod gpu_tex;
+pub mod media;
+pub mod tv_target;
+pub mod vsrf;
+
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+
+use viper::camera::Camera;
+use viper::controls;
+use viper::menu::{Event, Menu, MenuHandler, Page, Row};
+use viper::{Flow, Game, Mod, Result, Vec3};
+use viper_rt::math;
+use viper_rt::sys;
+use viper_rt::win32;
+
+use capture::{CapturedFrame, WindowCapturer, WindowEntry};
+use channels::BroadcastChannel;
+use gpu_tex::{AspectMode, BlitParams, PipMode, Resolution, TvGpuSurface};
+use media::{MediaKind, MediaLibrary};
+use tv_target::{
+    scan_nearby_tvs, ActiveTvBinding, ShaderTarget, TvCandidate, SAFEHOUSE_SPOTS,
+};
+use vsrf::{VsrfConsumer, VsrfFrame};
+
+viper::register!(register);
+
+const PAGE_MAIN: u32 = 1;
+const PAGE_CAPTURE: u32 = 2;
+const PAGE_MEDIA: u32 = 3;
+const PAGE_TARGET: u32 = 4;
+const PAGE_PICTURE: u32 = 5;
+
+const FPS_OPTIONS: &[u32] = &[15, 24, 30, 45, 60];
+const SLIDESHOW_OPTIONS: &[u32] = &[0, 5, 10, 20, 60];
+
+/// Active video source for the TV.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TvSource {
+    Capture,
+    Channel,
+    Media,
+    Vsrf,
+}
+
+impl TvSource {
+    pub const ALL: [Self; 4] = [Self::Capture, Self::Channel, Self::Media, Self::Vsrf];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Capture => 0,
+            Self::Channel => 1,
+            Self::Media => 2,
+            Self::Vsrf => 3,
+        }
+    }
+
+    pub const fn from_index(i: usize) -> Self {
+        match i % 4 {
+            0 => Self::Capture,
+            1 => Self::Channel,
+            2 => Self::Media,
+            _ => Self::Vsrf,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Capture => "Window / Emulator",
+            Self::Channel => "Broadcast Channel",
+            Self::Media => "Local Media",
+            Self::Vsrf => "VSRF Stream",
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Capture => "capture",
+            Self::Channel => "channel",
+            Self::Media => "media",
+            Self::Vsrf => "vsrf",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "capture" | "window" | "emulator" => Self::Capture,
+            "media" | "local" | "slideshow" => Self::Media,
+            "vsrf" | "stream" | "shm" => Self::Vsrf,
+            _ => Self::Channel,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        Self::from_index(self.index() + 1)
+    }
+}
+
+/// Persisted mod configuration (synced with `mods/viper_in_game_tv.toml` and `viper_in_game_tv.ui.html`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TvConfig {
+    pub enabled: bool,
+    pub source: TvSource,
+    pub channel: BroadcastChannel,
+    pub window_filter: String,
+    pub stream_url: String,
+    pub resolution: Resolution,
+    pub fps: u32,
+    pub aspect: AspectMode,
+    pub pip: PipMode,
+    pub slideshow_secs: u32,
+    pub brightness: u16,
+    pub crt_scanlines: bool,
+    pub auto_lock: bool,
+    pub include_buildings: bool,
+}
+
+impl Default for TvConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            source: TvSource::Channel,
+            channel: BroadcastChannel::Synthwave,
+            window_filter: String::new(),
+            stream_url: String::new(),
+            resolution: Resolution::R540p,
+            fps: 30,
+            aspect: AspectMode::Fit,
+            pip: PipMode::Off,
+            slideshow_secs: 10,
+            brightness: 100,
+            crt_scanlines: false,
+            auto_lock: true,
+            include_buildings: false,
+        }
+    }
+}
+
+impl TvConfig {
+    fn load_from_settings(g: &Game<'_>) -> Self {
+        let s = g.settings();
+        let mut c = Self::default();
+        if let Some(v) = s.get_bool("enabled") {
+            c.enabled = v;
+        }
+        if let Some(v) = s.get("source") {
+            c.source = TvSource::parse(&v);
+        }
+        if let Some(v) = s.get("channel") {
+            c.channel = BroadcastChannel::parse(&v);
+        }
+        if let Some(v) = s.get("window_filter") {
+            c.window_filter = v;
+        }
+        if let Some(v) = s.get("stream_url") {
+            c.stream_url = v;
+        }
+        if let Some(v) = s.get("resolution") {
+            c.resolution = Resolution::parse(&v);
+        }
+        if let Some(v) = s.get_u64("fps") {
+            c.fps = (v as u32).clamp(15, 60);
+        }
+        if let Some(v) = s.get("aspect") {
+            c.aspect = AspectMode::parse(&v);
+        }
+        if let Some(v) = s.get("pip") {
+            c.pip = PipMode::parse(&v);
+        }
+        if let Some(v) = s.get_u64("slideshow_secs") {
+            c.slideshow_secs = (v as u32).min(300);
+        }
+        if let Some(v) = s.get_u64("brightness") {
+            c.brightness = (v as u16).clamp(50, 150);
+        }
+        if let Some(v) = s.get_bool("crt_scanlines") {
+            c.crt_scanlines = v;
+        }
+        if let Some(v) = s.get_bool("auto_lock") {
+            c.auto_lock = v;
+        }
+        if let Some(v) = s.get_bool("include_buildings") {
+            c.include_buildings = v;
+        }
+        c
+    }
+
+    fn save_to_settings(&self, g: &Game<'_>) {
+        let s = g.settings();
+        let _ = s.set("enabled", self.enabled);
+        let _ = s.set("source", self.source.key());
+        let _ = s.set("channel", self.channel.key());
+        let _ = s.set("window_filter", &self.window_filter);
+        let _ = s.set("stream_url", &self.stream_url);
+        let _ = s.set("resolution", self.resolution.key());
+        let _ = s.set("fps", self.fps);
+        let _ = s.set("aspect", self.aspect.key());
+        let _ = s.set("pip", self.pip.key());
+        let _ = s.set("slideshow_secs", self.slideshow_secs);
+        let _ = s.set("brightness", self.brightness);
+        let _ = s.set("crt_scanlines", self.crt_scanlines);
+        let _ = s.set("auto_lock", self.auto_lock);
+        let _ = s.set("include_buildings", self.include_buildings);
+        let _ = s.save();
+    }
+
+    fn blit_params(&self, src_bgra: bool) -> BlitParams {
+        BlitParams {
+            aspect: self.aspect,
+            brightness_pct: self.brightness,
+            crt_scanlines: self.crt_scanlines,
+            src_bgra,
+        }
+    }
+}
+
+/// Complete live runtime state of the In-Game TV mod.
+struct TvState {
+    cfg: TvConfig,
+    surface: TvGpuSurface,
+    binding: Option<ActiveTvBinding>,
+    candidates: Vec<TvCandidate>,
+    cand_cursor: usize,
+    capturer: WindowCapturer,
+    windows: Vec<WindowEntry>,
+    capture_frame: CapturedFrame,
+    last_capture_seq: u64,
+    media: MediaLibrary,
+    vsrf: VsrfConsumer,
+    vsrf_frame: VsrfFrame,
+    last_vsrf_seq: u64,
+    channel_buf: Vec<u8>,
+    channel_tick: u32,
+    focus_mode: bool,
+    focus_cam: Option<Camera>,
+    esc_was_down: bool,
+    last_frame_ms: u64,
+    last_scan_ms: u64,
+    last_window_scan_ms: u64,
+    picture_dirty: bool,
+    tick_started: bool,
+    first_bind_logged: bool,
+}
+
+impl TvState {
+    fn new(cfg: TvConfig) -> Self {
+        Self {
+            cfg,
+            surface: TvGpuSurface::new(),
+            binding: None,
+            candidates: Vec::new(),
+            cand_cursor: 0,
+            capturer: WindowCapturer::new(),
+            windows: Vec::new(),
+            capture_frame: CapturedFrame::default(),
+            last_capture_seq: 0,
+            media: MediaLibrary::new(),
+            vsrf: VsrfConsumer::new(),
+            vsrf_frame: VsrfFrame::default(),
+            last_vsrf_seq: 0,
+            channel_buf: Vec::new(),
+            channel_tick: 0,
+            focus_mode: false,
+            focus_cam: None,
+            esc_was_down: false,
+            last_frame_ms: 0,
+            last_scan_ms: 0,
+            last_window_scan_ms: 0,
+            picture_dirty: true,
+            tick_started: false,
+            first_bind_logged: false,
+        }
+    }
+
+    fn store_key_for_model(model_hash: u64) -> String {
+        format!("tv_shader.{model_hash:016x}")
+    }
+
+    fn saved_shader_target(g: &Game<'_>, model_hash: u64) -> ShaderTarget {
+        if model_hash == 0 {
+            return ShaderTarget::All;
+        }
+        g.store()
+            .get_i64(&Self::store_key_for_model(model_hash))
+            .map(|v| ShaderTarget::from_store_i32(v as i32))
+            .unwrap_or(ShaderTarget::All)
+    }
+
+    fn save_shader_target(g: &Game<'_>, model_hash: u64, target: ShaderTarget) {
+        if model_hash == 0 {
+            return;
+        }
+        let store = g.store();
+        let _ = store.set(&Self::store_key_for_model(model_hash), target.to_store_i32());
+        let _ = store.save();
+    }
+
+    fn set_power(&mut self, g: &Game<'_>, on: bool) {
+        self.cfg.enabled = on;
+        self.cfg.save_to_settings(g);
+        if on {
+            let _ = self.surface.ensure(self.cfg.resolution);
+            self.picture_dirty = true;
+            if self.cfg.auto_lock && self.binding.is_none() {
+                let _ = self.lock_best_nearby(g);
+            }
+            if self.cfg.source == TvSource::Capture {
+                self.auto_attach_window(sys::now_ms());
+            } else if self.cfg.source == TvSource::Media {
+                self.media.ensure_loaded(sys::now_ms());
+            }
+        } else {
+            self.exit_focus(g);
+            self.capturer.stop();
+            self.restore_tv();
+            self.surface.hide_pip(g);
+        }
+    }
+
+    fn restore_tv(&mut self) {
+        if let Some(mut b) = self.binding.take() {
+            b.restore();
+            viper::log!(
+                "in-game-tv: restored vanilla TV shaders (model={:#x})",
+                b.candidate.model_hash
+            );
+        }
+    }
+
+    fn refresh_candidates(&mut self, g: &Game<'_>) -> usize {
+        let Ok(player) = g.player() else {
+            return 0;
+        };
+        let Ok(pos) = player.position() else {
+            return 0;
+        };
+        let cam = g.gameplay_camera();
+        let cam_fwd = math::look_direction(cam.rotation);
+        self.candidates = scan_nearby_tvs(
+            pos,
+            Some(cam.position),
+            Some(cam_fwd),
+            22.0,
+            self.cfg.include_buildings,
+        );
+        self.cand_cursor = 0;
+        self.candidates.len()
+    }
+
+    fn bind_candidate(&mut self, g: &Game<'_>, cand: TvCandidate) -> bool {
+        if !self.surface.ensure(self.cfg.resolution) {
+            return false;
+        }
+        let img = self.surface.front_image();
+        if img == 0 {
+            return false;
+        }
+        self.restore_tv();
+        let mut target = Self::saved_shader_target(g, cand.model_hash);
+        if let ShaderTarget::Single(idx) = target {
+            if idx >= cand.shader_count {
+                target = ShaderTarget::All;
+            }
+        }
+        if let Some(b) = ActiveTvBinding::bind(cand, target, img) {
+            if !self.first_bind_logged {
+                self.first_bind_logged = true;
+                viper::log!(
+                    "in-game-tv: locked onto {} (model={:#x}, dist={:.2}m, shaders={}, slots_bound={})",
+                    b.candidate.short_label(),
+                    b.candidate.model_hash,
+                    b.candidate.distance,
+                    b.candidate.shader_count,
+                    b.bound_slot_count()
+                );
+            }
+            self.binding = Some(b);
+            self.picture_dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn lock_best_nearby(&mut self, g: &Game<'_>) -> bool {
+        if self.refresh_candidates(g) == 0 {
+            return false;
+        }
+        let best = self.candidates[0].clone();
+        self.cand_cursor = 0;
+        self.bind_candidate(g, best)
+    }
+
+    fn cycle_next_tv(&mut self, g: &Game<'_>) -> Option<String> {
+        if self.candidates.is_empty() {
+            self.refresh_candidates(g);
+        }
+        if self.candidates.is_empty() {
+            return None;
+        }
+        self.cand_cursor = (self.cand_cursor + 1) % self.candidates.len();
+        let cand = self.candidates[self.cand_cursor].clone();
+        let label = cand.short_label();
+        if self.bind_candidate(g, cand) {
+            Some(label)
+        } else {
+            None
+        }
+    }
+
+    fn cycle_shader_target(&mut self, g: &Game<'_>) -> Option<String> {
+        let b = self.binding.as_ref()?;
+        let cand = b.candidate.clone();
+        let next = b.target.next(cand.shader_count);
+        let label = next.label(cand.shader_count);
+        Self::save_shader_target(g, cand.model_hash, next);
+        let img = self.surface.front_image();
+        self.restore_tv();
+        if let Some(nb) = ActiveTvBinding::bind(cand, next, img) {
+            self.binding = Some(nb);
+            Some(label)
+        } else {
+            None
+        }
+    }
+
+    fn refresh_windows(&mut self) -> usize {
+        self.windows = capture::list_windows(&self.cfg.window_filter);
+        self.windows.len()
+    }
+
+    fn auto_attach_window(&mut self, now_ms: u64) -> bool {
+        if self.capturer.is_running() && self.capturer.target_alive() {
+            return true;
+        }
+        if now_ms.saturating_sub(self.last_window_scan_ms) < 2000 && !self.windows.is_empty() {
+            return false;
+        }
+        self.last_window_scan_ms = now_ms;
+        self.refresh_windows();
+        let Some(best) = capture::pick_best_window(&self.windows, &self.cfg.window_filter).cloned()
+        else {
+            return false;
+        };
+        let (w, h) = self.cfg.resolution.dims();
+        self.last_capture_seq = 0;
+        let ok = self.capturer.start(best.hwnd, &best.title, w, h, self.cfg.fps);
+        if ok {
+            viper::log!(
+                "in-game-tv: capturing window '{}' [{}]",
+                best.title,
+                best.category.tag()
+            );
+        }
+        ok
+    }
+
+    fn select_window(&mut self, entry: &WindowEntry) -> bool {
+        let (w, h) = self.cfg.resolution.dims();
+        self.last_capture_seq = 0;
+        self.cfg.source = TvSource::Capture;
+        let ok = self
+            .capturer
+            .start(entry.hwnd, &entry.title, w, h, self.cfg.fps);
+        if ok {
+            viper::log!(
+                "in-game-tv: switched capture to '{}' [{}]",
+                entry.title,
+                entry.category.tag()
+            );
+        }
+        ok
+    }
+
+    fn toggle_focus(&mut self, g: &Game<'_>) -> bool {
+        if self.focus_mode {
+            self.exit_focus(g);
+            false
+        } else {
+            self.enter_focus(g);
+            true
+        }
+    }
+
+    fn enter_focus(&mut self, g: &Game<'_>) {
+        self.focus_mode = true;
+        self.esc_was_down = win32::async_key_down(0x1B);
+
+        // Position a comfortable viewing camera pointed at the locked TV (if we have one).
+        if let (Some(b), Ok(player)) = (self.binding.as_ref(), g.player()) {
+            if let Ok(ppos) = player.position() {
+                let tv_pos = b.candidate.pos;
+                let mut dx = ppos.x - tv_pos.x;
+                let mut dy = ppos.y - tv_pos.y;
+                let horiz = viper::glb::sqrt_f32(dx * dx + dy * dy);
+                if horiz > 0.15 {
+                    dx /= horiz;
+                    dy /= horiz;
+                } else {
+                    dx = 0.0;
+                    dy = 1.0;
+                }
+                let view_dist = (b.candidate.extents[2] * 1.45).clamp(1.15, 2.6);
+                let cam_pos = Vec3::new(
+                    tv_pos.x + dx * view_dist,
+                    tv_pos.y + dy * view_dist,
+                    tv_pos.z + 0.08,
+                );
+                let rot = math::look_rotation(cam_pos, tv_pos);
+                if let Ok(cam) = g.create_camera(cam_pos, rot, 48.0) {
+                    let _ = cam.look_at(cam_pos, tv_pos);
+                    let _ = g.render_cameras(&cam, 380);
+                    self.focus_cam = Some(cam);
+                }
+            }
+        }
+    }
+
+    fn exit_focus(&mut self, g: &Game<'_>) {
+        if !self.focus_mode && self.focus_cam.is_none() {
+            return;
+        }
+        self.focus_mode = false;
+        if let Some(cam) = self.focus_cam.take() {
+            let _ = g.stop_rendering_cameras(300);
+            cam.destroy();
+        }
+    }
+
+    fn tick(&mut self, g: &Game<'_>) {
+        let now = sys::now_ms();
+
+        // Focus / Emulator Pass-Through Mode: suppress GTA VI controls while active; Escape exits.
+        if self.focus_mode {
+            let _ = controls::disable_all_for(g, 250);
+            let esc = win32::async_key_down(0x1B);
+            if esc && !self.esc_was_down {
+                self.exit_focus(g);
+                let _ = g.notify("TV Focus / Emulator Pass-Through OFF");
+            }
+            self.esc_was_down = esc;
+        }
+
+        if !self.cfg.enabled {
+            return;
+        }
+
+        // Ensure double-buffered native SgaImage exists at configured resolution.
+        let (want_w, want_h) = self.cfg.resolution.dims();
+        if !self.surface.is_ready() || self.surface.dims() != (want_w, want_h) {
+            self.restore_tv();
+            if !self.surface.ensure(self.cfg.resolution) {
+                return;
+            }
+            self.picture_dirty = true;
+            if self.cfg.source == TvSource::Capture {
+                self.capturer.update_params(want_w, want_h, self.cfg.fps);
+            }
+        }
+
+        // Validate existing TV binding; auto-acquire nearby TV if lost or unset.
+        if let Some(b) = self.binding.as_ref() {
+            if !b.still_alive() {
+                self.binding = None;
+            }
+        }
+        if self.binding.is_none() && self.cfg.auto_lock && now.saturating_sub(self.last_scan_ms) >= 1500 {
+            self.last_scan_ms = now;
+            let _ = self.lock_best_nearby(g);
+        }
+
+        // Frame pacing.
+        let frame_interval_ms = (1000 / self.cfg.fps.clamp(5, 60)) as u64;
+        if !self.picture_dirty && now.saturating_sub(self.last_frame_ms) < frame_interval_ms {
+            return;
+        }
+
+        let mut uploaded = false;
+        match self.cfg.source {
+            TvSource::Capture => {
+                if !self.capturer.is_running() || !self.capturer.target_alive() {
+                    self.auto_attach_window(now);
+                }
+                let got_new = self
+                    .capturer
+                    .poll_frame(self.last_capture_seq, &mut self.capture_frame);
+                if got_new {
+                    self.last_capture_seq = self.capture_frame.seq;
+                }
+                if (got_new || self.picture_dirty) && !self.capture_frame.bgra.is_empty() {
+                    let stride = (self.capture_frame.width as usize) * 4;
+                    uploaded = self.surface.upload_frame(
+                        &self.capture_frame.bgra,
+                        self.capture_frame.width,
+                        self.capture_frame.height,
+                        stride,
+                        self.cfg.blit_params(true),
+                    );
+                } else if !self.capturer.is_running() && now.saturating_sub(self.last_frame_ms) >= 66 {
+                    // Stand-by live broadcast card when no matching desktop window is open yet.
+                    uploaded = self.upload_channel_frame(g);
+                }
+            }
+            TvSource::Channel => {
+                // Smooth ~20 FPS for built-in procedural channels (low CPU, crisp animation).
+                if self.picture_dirty || now.saturating_sub(self.last_frame_ms) >= 50 {
+                    uploaded = self.upload_channel_frame(g);
+                }
+            }
+            TvSource::Media => {
+                self.media.ensure_loaded(now);
+                self.media.tick_slideshow(self.cfg.slideshow_secs, now);
+                if self.media.dirty || self.picture_dirty {
+                    if let Some(frame) = self.media.current_frame.as_ref() {
+                        let stride = (frame.width as usize) * 4;
+                        uploaded = self.surface.upload_frame(
+                            &frame.rgba,
+                            frame.width,
+                            frame.height,
+                            stride,
+                            self.cfg.blit_params(false),
+                        );
+                        if uploaded {
+                            self.media.dirty = false;
+                        }
+                    } else if now.saturating_sub(self.last_frame_ms) >= 100 {
+                        // Show built-in test card if `mods/tv_media/` has no images yet.
+                        uploaded = self.upload_channel_frame(g);
+                    }
+                }
+            }
+            TvSource::Vsrf => {
+                let got = self.vsrf.poll(
+                    now,
+                    want_w,
+                    want_h,
+                    true,
+                    self.focus_mode,
+                    self.last_vsrf_seq,
+                    &mut self.vsrf_frame,
+                );
+                if got {
+                    self.last_vsrf_seq = self.vsrf_frame.seq;
+                }
+                if (got || self.picture_dirty) && !self.vsrf_frame.bgra.is_empty() {
+                    let stride = (self.vsrf_frame.width as usize) * 4;
+                    uploaded = self.surface.upload_frame(
+                        &self.vsrf_frame.bgra,
+                        self.vsrf_frame.width,
+                        self.vsrf_frame.height,
+                        stride,
+                        self.cfg.blit_params(true),
+                    );
+                } else if !self.vsrf.is_connected() && now.saturating_sub(self.last_frame_ms) >= 100 {
+                    uploaded = self.upload_channel_frame(g);
+                }
+            }
+        }
+
+        if uploaded {
+            self.last_frame_ms = now;
+            self.picture_dirty = false;
+            let front = self.surface.front_image();
+            if let Some(b) = self.binding.as_mut() {
+                if !b.update_image(front) {
+                    self.binding = None;
+                }
+            }
+            let _ = self.surface.sync_pip(g, self.cfg.pip, true);
+        }
+    }
+
+    fn upload_channel_frame(&mut self, g: &Game<'_>) -> bool {
+        // Render procedural channels at 320x180 and scale smoothly into the GPU texture
+        // (very fast even on CPU-bound frames, sharp retro aesthetic).
+        let cw = 320u32;
+        let ch = 180u32;
+        let (hour, min) = g.clock();
+        self.channel_tick = self.channel_tick.wrapping_add(1);
+        channels::render_channel(
+            self.cfg.channel,
+            cw,
+            ch,
+            self.channel_tick,
+            hour as u8,
+            min as u8,
+            &mut self.channel_buf,
+        );
+        self.surface.upload_frame(
+            &self.channel_buf,
+            cw,
+            ch,
+            (cw as usize) * 4,
+            self.cfg.blit_params(false),
+        )
+    }
+
+    fn shutdown(&mut self, g: &Game<'_>) {
+        self.exit_focus(g);
+        self.capturer.stop();
+        self.vsrf.disconnect();
+        self.restore_tv();
+        self.surface.shutdown(g);
+    }
+}
+
+fn register(m: &mut Mod) {
+    m.description(
+        "Stream emulators (PCSX2, RetroArch, PPSSPP, Dolphin, RPCS3), desktop windows, local media, VSRF streams, and live broadcast channels onto Jason's TV and in-world TVs.",
+    );
+
+    let state = Rc::new(RefCell::new(TvState::new(TvConfig::default())));
+
+    let st_start = Rc::clone(&state);
+    m.on_start(move |g| {
+        let cfg = TvConfig::load_from_settings(g);
+        let auto_on = cfg.enabled;
+        let should_start_tick = {
+            let mut s = st_start.borrow_mut();
+            s.cfg = cfg;
+            let start = !s.tick_started;
+            s.tick_started = true;
+            start
+        };
+        if auto_on {
+            st_start.borrow_mut().set_power(g, true);
+        }
+        if should_start_tick {
+            let st_tick = Rc::clone(&st_start);
+            g.every(16, move |g| {
+                st_tick.borrow_mut().tick(g);
+                Ok(Flow::Continue)
+            });
+        }
+        viper::log!("in-game-tv: ready (open via VIper Mod Menu)");
+        Ok(())
+    });
+
+    // Unified VIper Mod Menu (NO hardcoded F# hotkey!).
+    m.mod_menu(TvMenu(Rc::clone(&state)));
+
+    // Optional unbound quick actions (players can bind in VIper Launcher -> Key Bindings).
+    let st = Rc::clone(&state);
+    m.unbound_action("toggle_tv", move |g| {
+        let mut s = st.borrow_mut();
+        let next = !s.cfg.enabled;
+        s.set_power(g, next);
+        let msg = if next { "In-Game TV: ON" } else { "In-Game TV: OFF (vanilla restored)" };
+        g.notify(msg)
+    });
+
+    let st = Rc::clone(&state);
+    m.unbound_action("focus_tv", move |g| {
+        let mut s = st.borrow_mut();
+        let on = s.toggle_focus(g);
+        let msg = if on {
+            "TV Focus / Emulator Pass-Through ON (Esc to exit)"
+        } else {
+            "TV Focus / Emulator Pass-Through OFF"
+        };
+        g.notify(msg)
+    });
+
+    let st = Rc::clone(&state);
+    m.unbound_action("next_source", move |g| {
+        let mut s = st.borrow_mut();
+        s.cfg.source = s.cfg.source.next();
+        s.cfg.save_to_settings(g);
+        s.picture_dirty = true;
+        if s.cfg.source == TvSource::Capture {
+            s.auto_attach_window(sys::now_ms());
+        } else if s.cfg.source == TvSource::Media {
+            s.media.ensure_loaded(sys::now_ms());
+        }
+        let label = s.cfg.source.label();
+        g.notify(&format!("TV Source: {label}"))
+    });
+
+    let st = Rc::clone(&state);
+    m.unbound_action("next_tv", move |g| {
+        let mut s = st.borrow_mut();
+        if !s.cfg.enabled {
+            s.set_power(g, true);
+        }
+        match s.cycle_next_tv(g) {
+            Some(label) => g.notify(&format!("Locked TV: {label}")),
+            None => g.notify("No TV props found nearby (try Jason's House or PiP mode)"),
+        }
+    });
+
+    let st = Rc::clone(&state);
+    m.unbound_action("teleport_jason_tv", move |g| {
+        let spot = &SAFEHOUSE_SPOTS[0];
+        if let Ok(p) = g.player() {
+            let _ = p.teleport(spot.pos);
+        }
+        let mut s = st.borrow_mut();
+        if s.cfg.enabled {
+            s.last_scan_ms = 0;
+        }
+        g.notify("Teleported to Jason's House TV")
+    });
+
+    let st_unload = Rc::clone(&state);
+    m.on_unload(move |g| {
+        st_unload.borrow_mut().shutdown(g);
+        Ok(())
+    });
+}
+
+struct TvMenu(Rc<RefCell<TvState>>);
+
+impl TvMenu {
+    fn main_page(&self) -> Page {
+        let s = self.0.borrow();
+        let tv_detail = match s.binding.as_ref() {
+            Some(b) => b.candidate.short_label(),
+            None => "None locked".into(),
+        };
+        let src_detail = match s.cfg.source {
+            TvSource::Capture => {
+                if s.capturer.is_running() && !s.capturer.target_title().is_empty() {
+                    s.capturer.target_title().to_string()
+                } else {
+                    "Pick Window".into()
+                }
+            }
+            TvSource::Channel => s.cfg.channel.label().into(),
+            TvSource::Media => {
+                if !s.media.current_name.is_empty() {
+                    s.media.current_name.clone()
+                } else {
+                    format!("{} img", s.media.image_count())
+                }
+            }
+            TvSource::Vsrf => {
+                if s.vsrf.is_connected() {
+                    "Connected".into()
+                } else {
+                    "Waiting tv_surface.shm".into()
+                }
+            }
+        };
+        let shader_label = match s.binding.as_ref() {
+            Some(b) => b.target.label(b.candidate.shader_count),
+            None => "Lock a TV first".into(),
+        };
+
+        Page::new(
+            PAGE_MAIN,
+            "In-Game TV",
+            vec![
+                Row::toggle("TV Power", s.cfg.enabled)
+                    .description("Stream live video onto the locked in-world TV and/or PiP."),
+                Row::toggle("Focus / Emulator Pass-Through", s.focus_mode)
+                    .description("Aim camera at the TV and freeze GTA controls so your gamepad drives PCSX2/RetroArch (Esc to exit)."),
+                Row::action("Video Source")
+                    .detail(format!("{} ({})", s.cfg.source.label(), src_detail))
+                    .description("Cycle between live desktop/emulator capture, broadcast channels, local media, or VSRF."),
+                Row::action("Lock Nearest / Aimed TV")
+                    .detail(tv_detail)
+                    .description("Look toward Jason's TV (or any TV prop) and lock onto it."),
+                Row::action("Screen Shader Slot")
+                    .detail(shader_label)
+                    .description("Cycle which material on the TV prop receives video (saved per TV model)."),
+                Row::submenu("Window & Emulator Capture")
+                    .description("Pick PCSX2, RetroArch, PPSSPP, Dolphin, RPCS3, VLC, Chrome/YouTube, or any open window."),
+                Row::submenu("Local Media & Broadcast Channels")
+                    .description("Switch built-in Leonida channels, browse mods/tv_media/ images, or check VSRF stream."),
+                Row::submenu("TV Target & Safehouses")
+                    .description("Browse nearby TV props or teleport straight to Jason's House and Leonida safehouse TVs."),
+                Row::submenu("Picture, PiP & Performance")
+                    .description("Resolution, FPS cap, aspect fit/fill, brightness, CRT scanlines, and Picture-in-Picture."),
+                Row::action("Restore Vanilla TV")
+                    .description("Detach the live feed and restore the TV prop's original textures."),
+            ],
+        )
+    }
+
+    fn capture_page(&self) -> Page {
+        let s = self.0.borrow();
+        let active_hwnd = s.capturer.target_hwnd();
+        let mut rows = vec![
+            Row::action("Refresh Open Windows")
+                .detail(format!("{} found", s.windows.len()))
+                .description("Re-scan all visible desktop windows (emulators & media players sorted first)."),
+            Row::action("Auto-Select Best Emulator / Window")
+                .detail(if s.cfg.window_filter.is_empty() {
+                    "Any".into()
+                } else {
+                    s.cfg.window_filter.clone()
+                })
+                .description("Automatically attach to the top-ranked emulator or filter match."),
+        ];
+        if s.windows.is_empty() {
+            rows.push(
+                Row::action("No desktop windows found")
+                    .description("Open PCSX2, RetroArch, PPSSPP, VLC, or a browser window, then press Refresh."),
+            );
+        } else {
+            for w in &s.windows {
+                let tag = if active_hwnd != 0 && active_hwnd == w.hwnd {
+                    format!("* {}", w.category.tag())
+                } else {
+                    w.category.tag().into()
+                };
+                rows.push(
+                    Row::action(w.display_label())
+                        .detail(tag)
+                        .description(w.title.clone()),
+                );
+            }
+        }
+        Page::new(PAGE_CAPTURE, "Window & Emulator Capture", rows)
+    }
+
+    fn media_page(&self) -> Page {
+        let s = self.0.borrow();
+        let slide_label = if s.cfg.slideshow_secs == 0 {
+            "Manual".into()
+        } else {
+            format!("{}s", s.cfg.slideshow_secs)
+        };
+        let mut rows = vec![
+            Row::action("Broadcast Channel")
+                .detail(s.cfg.channel.label())
+                .description("Cycle built-in live animated Leonida channels (always works with zero setup)."),
+            Row::action("Scan mods/tv_media/")
+                .detail(format!(
+                    "{} img / {} vid",
+                    s.media.image_count(),
+                    s.media.video_count()
+                ))
+                .description("Drop .png / .jpg files in <game>/mods/tv_media/ for instant slideshows."),
+            Row::action("Next Image")
+                .detail(s.media.current_name.clone())
+                .description("Advance to the next image in mods/tv_media/."),
+            Row::action("Previous Image")
+                .description("Go back to the previous image in mods/tv_media/."),
+            Row::action("Slideshow Interval")
+                .detail(slide_label)
+                .description("Cycle auto-advance interval for mods/tv_media/ images."),
+            Row::action("VSRF Stream (tv_surface.shm)")
+                .detail(if s.vsrf.is_connected() {
+                    "Connected"
+                } else {
+                    "Not Found"
+                })
+                .description("Switch to VSRF v1 shared-memory stream (independent of Phone OS)."),
+        ];
+        for (idx, entry) in s.media.entries.iter().take(20).enumerate() {
+            let active = entry.kind == MediaKind::Image && idx == s.media.current_idx && !s.media.current_name.is_empty();
+            let tag = match (entry.kind, active) {
+                (MediaKind::Image, true) => "* IMG",
+                (MediaKind::Image, false) => "IMG",
+                (MediaKind::Video, _) => "VID",
+            };
+            rows.push(
+                Row::action(entry.name.clone())
+                    .detail(tag)
+                    .description(if entry.kind == MediaKind::Image {
+                        "Show this image on the TV."
+                    } else {
+                        "Video file: play in VLC/mpv/browser and pick it in Window Capture."
+                    }),
+            );
+        }
+        Page::new(PAGE_MEDIA, "Local Media & Channels", rows)
+    }
+
+    fn target_page(&self) -> Page {
+        let s = self.0.borrow();
+        let locked_sg = s.binding.as_ref().map(|b| b.candidate.shader_group).unwrap_or(0);
+        let mut rows = vec![
+            Row::action("Scan & Lock Nearest / Aimed TV")
+                .detail(format!("{} nearby", s.candidates.len()))
+                .description("Finds the best TV prop in front of you (within 22m) and binds the live feed."),
+            Row::action("Cycle Next Nearby TV")
+                .description("Step through every nearby TV/screen candidate one by one."),
+            Row::toggle("Include Wall / Building Screens", s.cfg.include_buildings)
+                .description("Also scan Pool::Buildings for wall-mounted monitors and club screens."),
+            Row::action("Restore Vanilla TV")
+                .description("Restore the locked prop's original game textures."),
+        ];
+        for spot in SAFEHOUSE_SPOTS {
+            rows.push(
+                Row::action(format!("Go to: {}", spot.name))
+                    .detail("TP")
+                    .description("Teleport to this interior to watch or test the TV."),
+            );
+        }
+        for c in s.candidates.iter().take(12) {
+            let dist = if locked_sg != 0 && locked_sg == c.shader_group {
+                format!("* {:.1}m", c.distance)
+            } else {
+                format!("{:.1}m", c.distance)
+            };
+            rows.push(
+                Row::action(c.short_label())
+                    .detail(dist)
+                    .description("Lock live TV video onto this prop."),
+            );
+        }
+        Page::new(PAGE_TARGET, "TV Target & Safehouses", rows)
+    }
+
+    fn picture_page(&self) -> Page {
+        let s = self.0.borrow();
+        Page::new(
+            PAGE_PICTURE,
+            "Picture, PiP & Performance",
+            vec![
+                Row::action("Texture Resolution")
+                    .detail(s.cfg.resolution.label())
+                    .description("Cycle GPU texture size (re-allocates double-buffered SgaImage)."),
+                Row::action("Target FPS")
+                    .detail(format!("{} FPS", s.cfg.fps))
+                    .description("Cycle maximum capture and upload frame rate (15-60 FPS)."),
+                Row::action("Aspect Ratio")
+                    .detail(s.cfg.aspect.label())
+                    .description("Cycle how 4:3 PS2/retro or ultrawide sources fit the 16:9 TV."),
+                Row::action("Brightness")
+                    .detail(format!("{}%", s.cfg.brightness))
+                    .description("Step screen brightness (50% - 150%) for daytime or dark safehouses."),
+                Row::toggle("Retro CRT Scanlines", s.cfg.crt_scanlines)
+                    .description("Subtle classic CRT scanline filter (great for PS2/RetroArch!)."),
+                Row::action("Picture-in-Picture Fallback")
+                    .detail(s.cfg.pip.label())
+                    .description("Cycle floating screen mode for watching even away from a TV prop."),
+                Row::toggle("Auto-Lock Nearest TV", s.cfg.auto_lock)
+                    .description("Automatically lock onto the nearest TV prop when powered on."),
+            ],
+        )
+    }
+
+    fn refresh_current_page(&self, menu: &mut Menu) {
+        let Some(page_id) = menu.page().map(|p| p.id) else {
+            return;
+        };
+        let fresh = match page_id {
+            PAGE_MAIN => self.main_page(),
+            PAGE_CAPTURE => self.capture_page(),
+            PAGE_MEDIA => self.media_page(),
+            PAGE_TARGET => self.target_page(),
+            PAGE_PICTURE => self.picture_page(),
+            _ => return,
+        };
+        if let Some(p) = menu.page_mut() {
+            p.set_rows(fresh.rows);
+        }
+    }
+}
+
+impl MenuHandler for TvMenu {
+    fn open(&mut self, g: &Game<'_>) -> Result<Page> {
+        {
+            let mut s = self.0.borrow_mut();
+            if s.candidates.is_empty() {
+                s.refresh_candidates(g);
+            }
+        }
+        Ok(self.main_page())
+    }
+
+    fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
+        match event {
+            Event::Toggled { page, row, on } => {
+                {
+                    let mut s = self.0.borrow_mut();
+                    match (page, row) {
+                        (PAGE_MAIN, 0) => s.set_power(g, on),
+                        (PAGE_MAIN, 1) => {
+                            if on {
+                                s.enter_focus(g);
+                            } else {
+                                s.exit_focus(g);
+                            }
+                        }
+                        (PAGE_TARGET, 2) => {
+                            s.cfg.include_buildings = on;
+                            s.cfg.save_to_settings(g);
+                            s.refresh_candidates(g);
+                        }
+                        (PAGE_PICTURE, 4) => {
+                            s.cfg.crt_scanlines = on;
+                            s.cfg.save_to_settings(g);
+                            s.picture_dirty = true;
+                        }
+                        (PAGE_PICTURE, 6) => {
+                            s.cfg.auto_lock = on;
+                            s.cfg.save_to_settings(g);
+                        }
+                        _ => {}
+                    }
+                }
+                self.refresh_current_page(menu);
+            }
+            Event::Selected { page, row } => match (page, row) {
+                (PAGE_MAIN, 2) => {
+                    let label = {
+                        let mut s = self.0.borrow_mut();
+                        s.cfg.source = s.cfg.source.next();
+                        s.cfg.save_to_settings(g);
+                        s.picture_dirty = true;
+                        if s.cfg.source == TvSource::Capture {
+                            s.auto_attach_window(sys::now_ms());
+                        } else if s.cfg.source == TvSource::Media {
+                            s.media.ensure_loaded(sys::now_ms());
+                        }
+                        s.cfg.source.label()
+                    };
+                    let _ = g.notify(&format!("TV Source: {label}"));
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_MAIN, 3) => {
+                    let ok = {
+                        let mut s = self.0.borrow_mut();
+                        if !s.cfg.enabled {
+                            s.set_power(g, true);
+                        }
+                        s.lock_best_nearby(g)
+                    };
+                    let _ = g.notify(if ok {
+                        "Locked onto nearest TV prop"
+                    } else {
+                        "No TV prop found within 22m"
+                    });
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_MAIN, 4) => {
+                    let msg = self.0.borrow_mut().cycle_shader_target(g);
+                    if let Some(m) = msg {
+                        let _ = g.notify(&format!("TV Screen: {m}"));
+                    } else {
+                        let _ = g.notify("Lock onto a TV prop first");
+                    }
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_MAIN, 5) => {
+                    self.0.borrow_mut().refresh_windows();
+                    menu.push(self.capture_page());
+                }
+                (PAGE_MAIN, 6) => {
+                    self.0.borrow_mut().media.scan();
+                    menu.push(self.media_page());
+                }
+                (PAGE_MAIN, 7) => {
+                    self.0.borrow_mut().refresh_candidates(g);
+                    menu.push(self.target_page());
+                }
+                (PAGE_MAIN, 8) => {
+                    menu.push(self.picture_page());
+                }
+                (PAGE_MAIN, 9) | (PAGE_TARGET, 3) => {
+                    {
+                        let mut s = self.0.borrow_mut();
+                        s.restore_tv();
+                        s.surface.hide_pip(g);
+                    }
+                    let _ = g.notify("Restored vanilla TV textures");
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_CAPTURE, 0) => {
+                    let n = self.0.borrow_mut().refresh_windows();
+                    let _ = g.notify(&format!("Found {n} capturable windows"));
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_CAPTURE, 1) => {
+                    let ok = {
+                        let mut s = self.0.borrow_mut();
+                        s.cfg.source = TvSource::Capture;
+                        if !s.cfg.enabled {
+                            s.set_power(g, true);
+                        }
+                        s.last_window_scan_ms = 0;
+                        s.auto_attach_window(sys::now_ms())
+                    };
+                    if ok {
+                        let title = self.0.borrow().capturer.target_title().to_string();
+                        let _ = g.notify(&format!("Capturing: {title}"));
+                    } else {
+                        let _ = g.notify("No matching desktop window open");
+                    }
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_CAPTURE, r) if r >= 2 => {
+                    let picked = self.0.borrow().windows.get(r - 2).cloned();
+                    if let Some(entry) = picked {
+                        let ok = {
+                            let mut s = self.0.borrow_mut();
+                            if !s.cfg.enabled {
+                                s.set_power(g, true);
+                            }
+                            let ok = s.select_window(&entry);
+                            s.cfg.save_to_settings(g);
+                            ok
+                        };
+                        if ok {
+                            let _ = g.notify(&format!("Streaming: {}", entry.title));
+                        }
+                    }
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_MEDIA, 0) => {
+                    let label = {
+                        let mut s = self.0.borrow_mut();
+                        s.cfg.channel = s.cfg.channel.next();
+                        s.cfg.source = TvSource::Channel;
+                        s.cfg.save_to_settings(g);
+                        s.picture_dirty = true;
+                        s.cfg.channel.label()
+                    };
+                    let _ = g.notify(&format!("Channel: {label}"));
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_MEDIA, 1) => {
+                    let n = self.0.borrow_mut().media.scan();
+                    let _ = g.notify(&format!("Found {n} files in mods/tv_media/"));
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_MEDIA, 2) => {
+                    let ok = {
+                        let mut s = self.0.borrow_mut();
+                        s.cfg.source = TvSource::Media;
+                        s.media.step(true, sys::now_ms())
+                    };
+                    if !ok {
+                        let _ = g.notify("Drop .png / .jpg images into mods/tv_media/");
+                    }
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_MEDIA, 3) => {
+                    let _ = {
+                        let mut s = self.0.borrow_mut();
+                        s.cfg.source = TvSource::Media;
+                        s.media.step(false, sys::now_ms())
+                    };
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_MEDIA, 4) => {
+                    {
+                        let mut s = self.0.borrow_mut();
+                        let cur = SLIDESHOW_OPTIONS
+                            .iter()
+                            .position(|&v| v == s.cfg.slideshow_secs)
+                            .unwrap_or(0);
+                        s.cfg.slideshow_secs = SLIDESHOW_OPTIONS[(cur + 1) % SLIDESHOW_OPTIONS.len()];
+                        s.cfg.save_to_settings(g);
+                    }
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_MEDIA, 5) => {
+                    {
+                        let mut s = self.0.borrow_mut();
+                        s.cfg.source = TvSource::Vsrf;
+                        s.cfg.save_to_settings(g);
+                        s.picture_dirty = true;
+                    }
+                    let _ = g.notify("Switched to VSRF Stream (tv_surface.shm)");
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_MEDIA, r) if r >= 6 => {
+                    let idx = r - 6;
+                    let res = {
+                        let mut s = self.0.borrow_mut();
+                        s.cfg.source = TvSource::Media;
+                        if !s.cfg.enabled {
+                            s.set_power(g, true);
+                        }
+                        s.media.load_index(idx, sys::now_ms())
+                    };
+                    match res {
+                        Ok(()) => {
+                            let name = self.0.borrow().media.current_name.clone();
+                            let _ = g.notify(&format!("Showing: {name}"));
+                        }
+                        Err(e) => {
+                            let _ = g.notify(e);
+                        }
+                    }
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_TARGET, 0) => {
+                    let ok = {
+                        let mut s = self.0.borrow_mut();
+                        if !s.cfg.enabled {
+                            s.set_power(g, true);
+                        }
+                        s.lock_best_nearby(g)
+                    };
+                    let _ = g.notify(if ok {
+                        "Locked onto best nearby TV prop"
+                    } else {
+                        "No TV props found within 22m"
+                    });
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_TARGET, 1) => {
+                    let res = {
+                        let mut s = self.0.borrow_mut();
+                        if !s.cfg.enabled {
+                            s.set_power(g, true);
+                        }
+                        s.cycle_next_tv(g)
+                    };
+                    match res {
+                        Some(label) => {
+                            let _ = g.notify(&format!("Locked: {label}"));
+                        }
+                        None => {
+                            let _ = g.notify("No nearby TV candidates");
+                        }
+                    }
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_TARGET, r) if r >= 4 => {
+                    let tp_start = 4usize;
+                    let tp_end = tp_start + SAFEHOUSE_SPOTS.len();
+                    if r < tp_end {
+                        let spot = &SAFEHOUSE_SPOTS[r - tp_start];
+                        if let Ok(p) = g.player() {
+                            let _ = p.teleport(spot.pos);
+                        }
+                        self.0.borrow_mut().last_scan_ms = 0;
+                        let _ = g.notify(&format!("Teleported to {}", spot.name));
+                    } else {
+                        let c_idx = r - tp_end;
+                        let cand = self.0.borrow().candidates.get(c_idx).cloned();
+                        if let Some(c) = cand {
+                            let label = c.short_label();
+                            let ok = {
+                                let mut s = self.0.borrow_mut();
+                                if !s.cfg.enabled {
+                                    s.set_power(g, true);
+                                }
+                                s.bind_candidate(g, c)
+                            };
+                            if ok {
+                                let _ = g.notify(&format!("Locked: {label}"));
+                            }
+                        }
+                    }
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_PICTURE, 0) => {
+                    {
+                        let mut s = self.0.borrow_mut();
+                        s.cfg.resolution = s.cfg.resolution.next();
+                        s.cfg.save_to_settings(g);
+                        s.picture_dirty = true;
+                    }
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_PICTURE, 1) => {
+                    {
+                        let mut s = self.0.borrow_mut();
+                        let cur = FPS_OPTIONS
+                            .iter()
+                            .position(|&f| f == s.cfg.fps)
+                            .unwrap_or(2);
+                        let fps = FPS_OPTIONS[(cur + 1) % FPS_OPTIONS.len()];
+                        s.cfg.fps = fps;
+                        let (w, h) = s.cfg.resolution.dims();
+                        s.capturer.update_params(w, h, fps);
+                        s.cfg.save_to_settings(g);
+                    }
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_PICTURE, 2) => {
+                    {
+                        let mut s = self.0.borrow_mut();
+                        s.cfg.aspect = s.cfg.aspect.next();
+                        s.cfg.save_to_settings(g);
+                        s.picture_dirty = true;
+                    }
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_PICTURE, 3) => {
+                    {
+                        let mut s = self.0.borrow_mut();
+                        s.cfg.brightness = if s.cfg.brightness >= 150 {
+                            50
+                        } else {
+                            (s.cfg.brightness + 10).min(150)
+                        };
+                        s.cfg.save_to_settings(g);
+                        s.picture_dirty = true;
+                    }
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_PICTURE, 5) => {
+                    {
+                        let mut s = self.0.borrow_mut();
+                        let pip = s.cfg.pip.next();
+                        s.cfg.pip = pip;
+                        s.cfg.save_to_settings(g);
+                        let on = s.cfg.enabled;
+                        let _ = s.surface.sync_pip(g, pip, on);
+                    }
+                    self.refresh_current_page(menu);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use capture::{classify_window, fit_capture_dims, pick_best_window, rank_windows, WindowCategory};
+    use gpu_tex::{blit_frame_rgba, compute_aspect_rects};
+    use media::{classify_media_filename, decode_image_rgba8, downsample_if_needed, DecodedImage};
+    use tv_target::score_tv_candidate;
+    use vsrf::{parse_vsrf_header, poll_vsrf_region, VSRF_MAGIC, VSRF_VERSION};
+
+    #[test]
+    fn emulator_windows_outrank_media_and_browsers_and_hide_gtavi() {
+        assert_eq!(classify_window("Grand Theft Auto VI", "grcWindow"), None);
+        assert_eq!(classify_window("Program Manager", "Progman"), None);
+        assert_eq!(classify_window("   ", "SomeClass"), None);
+
+        let emu = classify_window("PCSX2 v2.2 - GTA: Vice City Stories", "Qt6Window").unwrap();
+        let med = classify_window("VLC media player", "Qt5QWindowIcon").unwrap();
+        let web = classify_window("YouTube - Google Chrome", "Chrome_WidgetWin_1").unwrap();
+        let app = classify_window("Notepad", "Notepad").unwrap();
+
+        assert_eq!(emu.0, WindowCategory::Emulator);
+        assert_eq!(med.0, WindowCategory::MediaPlayer);
+        assert_eq!(web.0, WindowCategory::Browser);
+        assert_eq!(app.0, WindowCategory::Other);
+        assert!(emu.1 > med.1 && med.1 > web.1 && web.1 > app.1);
+
+        let entries = vec![
+            WindowEntry {
+                hwnd: 1,
+                title: "Notepad".into(),
+                class_name: "Notepad".into(),
+                category: app.0,
+                priority: app.1,
+            },
+            WindowEntry {
+                hwnd: 2,
+                title: "YouTube - Chrome".into(),
+                class_name: "Chrome_WidgetWin_1".into(),
+                category: web.0,
+                priority: web.1,
+            },
+            WindowEntry {
+                hwnd: 3,
+                title: "PCSX2 - Vice City Stories".into(),
+                class_name: "Qt".into(),
+                category: emu.0,
+                priority: emu.1,
+            },
+        ];
+        let ranked = rank_windows(entries.clone(), "");
+        assert_eq!(ranked[0].hwnd, 3);
+        let filtered = rank_windows(entries, "youtube");
+        assert_eq!(filtered[0].hwnd, 2);
+        assert_eq!(pick_best_window(&filtered, "youtube").unwrap().hwnd, 2);
+    }
+
+    #[test]
+    fn capture_dims_preserve_aspect_and_clamp() {
+        assert_eq!(fit_capture_dims(1920, 1080, 960, 540), (960, 540));
+        assert_eq!(fit_capture_dims(640, 480, 960, 540), (640, 480));
+        assert_eq!(fit_capture_dims(1600, 1200, 960, 540), (720, 540));
+    }
+
+    #[test]
+    fn aspect_fit_fill_stretch_math_is_accurate() {
+        // 4:3 PS2 frame into 16:9 TV texture.
+        let (dx, dy, dw, dh, sx, sy, sw, sh) =
+            compute_aspect_rects(640, 480, 960, 540, AspectMode::Fit);
+        assert_eq!((dy, dh, sx, sy, sw, sh), (0, 540, 0, 0, 640, 480));
+        assert_eq!(dw, 720);
+        assert_eq!(dx, 120);
+
+        let (dx, dy, dw, dh, sx, sy, sw, sh) =
+            compute_aspect_rects(640, 480, 960, 540, AspectMode::Fill);
+        assert_eq!((dx, dy, dw, dh, sx, sw), (0, 0, 960, 540, 0, 640));
+        assert_eq!(sh, 360);
+        assert_eq!(sy, 60);
+
+        let r = compute_aspect_rects(640, 480, 960, 540, AspectMode::Stretch);
+        assert_eq!(r, (0, 0, 960, 540, 0, 0, 640, 480));
+    }
+
+    #[test]
+    fn blit_converts_bgra_applies_brightness_and_crt_scanlines() {
+        // 2x2 BGRA solid [B=20, G=100, R=200, A=255]
+        let src = [
+            20u8, 100, 200, 255, 20, 100, 200, 255, 20, 100, 200, 255, 20, 100, 200, 255,
+        ];
+        let mut dst = vec![0u8; 4 * 4 * 4];
+        blit_frame_rgba(
+            &src,
+            2,
+            2,
+            8,
+            &mut dst,
+            4,
+            4,
+            16,
+            BlitParams {
+                aspect: AspectMode::Stretch,
+                brightness_pct: 100,
+                crt_scanlines: true,
+                src_bgra: true,
+            },
+        );
+        // Even row y=0: exact RGBA [200, 100, 20, 255]
+        assert_eq!(&dst[0..4], &[200, 100, 20, 255]);
+        // Odd row y=1: CRT scanline darkened (~78%)
+        assert!(dst[16] < dst[0] && dst[16] >= 150);
+        assert_eq!(dst[19], 255);
+    }
+
+    #[test]
+    fn tv_candidate_scoring_prefers_aimed_flat_panel_tv_over_clutter() {
+        // Flat 16:9 TV prop (thin=0.12m, h=0.72m, w=1.28m, 3 shaders, 2.5m away, dead-center aim)
+        let tv = score_tv_candidate([0.12, 0.72, 1.28], 3, 2.5, Some(0.98), false);
+        // Boxy table/fridge behind player (1.0 x 1.0 x 1.2m, 1 shader, 6m away)
+        let box_prop = score_tv_candidate([1.0, 1.0, 1.2], 1, 6.0, Some(-0.4), false);
+        assert!(tv > box_prop + 40.0, "tv={tv} box={box_prop}");
+    }
+
+    #[test]
+    fn png_decoder_handles_valid_8bit_rgba_png() {
+        // Construct a minimal valid 2x2 RGBA PNG with zlib-compressed scanlines (filter 0).
+        let raw_scanlines = [
+            0u8, 255, 0, 0, 255, 0, 255, 0, 255, // row 0: red, green
+            0u8, 0, 0, 255, 255, 255, 255, 0, 255, // row 1: blue, yellow
+        ];
+        let z = miniz_oxide::deflate::compress_to_vec_zlib(&raw_scanlines, 6);
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let push_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&0u32.to_be_bytes()); // CRC ignored by our parser
+        };
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&2u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&2u32.to_be_bytes());
+        ihdr[8] = 8; // bit depth
+        ihdr[9] = 6; // RGBA
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        push_chunk(&mut png, b"IDAT", &z);
+        push_chunk(&mut png, b"IEND", &[]);
+
+        let dec = decode_image_rgba8(&png).expect("PNG decode");
+        assert_eq!((dec.width, dec.height), (2, 2));
+        assert_eq!(&dec.rgba[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&dec.rgba[4..8], &[0, 255, 0, 255]);
+        assert_eq!(&dec.rgba[8..12], &[0, 0, 255, 255]);
+        assert_eq!(&dec.rgba[12..16], &[255, 255, 0, 255]);
+    }
+
+    #[test]
+    fn media_classification_and_downsample() {
+        assert_eq!(classify_media_filename("poster.PNG"), Some(MediaKind::Image));
+        assert_eq!(classify_media_filename("photo.jpeg"), Some(MediaKind::Image));
+        assert_eq!(classify_media_filename("trailer.mp4"), Some(MediaKind::Video));
+        assert_eq!(classify_media_filename("readme.txt"), None);
+
+        let big = DecodedImage {
+            width: 2560,
+            height: 1440,
+            rgba: vec![128u8; 2560 * 1440 * 4],
+        };
+        let small = downsample_if_needed(big, 1280, 720);
+        assert_eq!((small.width, small.height), (1280, 720));
+        assert_eq!(small.rgba.len(), 1280 * 720 * 4);
+    }
+
+    #[test]
+    fn vsrf_v1_header_and_triple_buffer_poll() {
+        let max_w = 4u32;
+        let max_h = 2u32;
+        let slot_bytes = 4096usize;
+        let buf_off = 4096usize;
+        let total = buf_off + slot_bytes * 3;
+        let mut mem = vec![0u8; total];
+
+        // Write VSRF v1 header
+        mem[0..4].copy_from_slice(&VSRF_MAGIC.to_le_bytes());
+        mem[4..8].copy_from_slice(&VSRF_VERSION.to_le_bytes());
+        mem[8..16].copy_from_slice(&(total as u64).to_le_bytes());
+        mem[16..20].copy_from_slice(&max_w.to_le_bytes());
+        mem[20..24].copy_from_slice(&max_h.to_le_bytes());
+        mem[24..32].copy_from_slice(&(buf_off as u64).to_le_bytes());
+
+        // Producer writes frame seq=7 into slot 1 and publishes middle = 1 | 4
+        let slot1_meta = 32 + 32;
+        mem[slot1_meta..slot1_meta + 4].copy_from_slice(&4u32.to_le_bytes());
+        mem[slot1_meta + 4..slot1_meta + 8].copy_from_slice(&2u32.to_le_bytes());
+        mem[slot1_meta + 24..slot1_meta + 32].copy_from_slice(&7u64.to_le_bytes());
+        mem[128..132].copy_from_slice(&(1u32 | 4u32).to_le_bytes()); // middle
+        mem[140..144].copy_from_slice(&1u32.to_le_bytes()); // producer_state = running
+        mem[184..192].copy_from_slice(&7u64.to_le_bytes()); // publish_seq
+
+        let px_off = buf_off + slot_bytes;
+        mem[px_off..px_off + 4].copy_from_slice(&[10, 20, 30, 255]);
+
+        let hdr = parse_vsrf_header(&mem).expect("valid VSRF header");
+        assert_eq!((hdr.max_width, hdr.max_height, hdr.slot_bytes), (4, 2, 4096));
+
+        let mut frame = VsrfFrame::default();
+        let got = unsafe {
+            poll_vsrf_region(mem.as_mut_ptr(), &hdr, 1234, 960, 540, true, false, 0, &mut frame)
+        };
+        assert!(got);
+        assert_eq!((frame.width, frame.height, frame.seq), (4, 2, 7));
+        assert!(frame.producer_running);
+        assert_eq!(&frame.bgra[0..4], &[10, 20, 30, 255]);
+
+        // Polling again with last_seq=7 yields no duplicate frame.
+        let got2 = unsafe {
+            poll_vsrf_region(mem.as_mut_ptr(), &hdr, 1250, 960, 540, true, false, 7, &mut frame)
+        };
+        assert!(!got2);
+    }
+
+    #[test]
+    fn built_in_channels_render_non_empty_frames() {
+        let mut buf = Vec::new();
+        for ch in [
+            BroadcastChannel::Synthwave,
+            BroadcastChannel::Smpte,
+            BroadcastChannel::LeonidaNews,
+        ] {
+            channels::render_channel(ch, 64, 36, 42, 21, 35, &mut buf);
+            assert_eq!(buf.len(), 64 * 36 * 4);
+            assert!(buf.iter().any(|&b| b != 0 && b != 255));
+        }
+    }
+
+    #[test]
+    fn config_enum_parsers_and_shader_store_round_trip() {
+        assert_eq!(TvSource::parse("capture"), TvSource::Capture);
+        assert_eq!(TvSource::parse("vsrf"), TvSource::Vsrf);
+        assert_eq!(TvSource::parse("media"), TvSource::Media);
+        assert_eq!(TvSource::parse("anything"), TvSource::Channel);
+        assert_eq!(Resolution::parse("720p").dims(), (1280, 720));
+        assert_eq!(AspectMode::parse("fill"), AspectMode::Fill);
+        assert_eq!(PipMode::parse("cinema"), PipMode::Cinema);
+        assert_eq!(ShaderTarget::from_store_i32(ShaderTarget::All.to_store_i32()), ShaderTarget::All);
+        assert_eq!(
+            ShaderTarget::from_store_i32(ShaderTarget::Single(2).to_store_i32()),
+            ShaderTarget::Single(2)
+        );
+    }
+}

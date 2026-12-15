@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>In-Game TV Settings</title>
+<style>
+  :root {
+    --fg: #f4f6fb;
+    --muted: #9aa4b8;
+    --card: rgba(255,255,255,0.05);
+    --border: rgba(255,255,255,0.11);
+    --accent: #a855f7;
+    --accent2: #06b6d4;
+    --ok: #34d399;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap { display: flex; flex-direction: column; gap: 14px; padding: 4px 2px 16px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+  h3 { margin: 0; font-size: 14px; font-weight: 600; letter-spacing: 0.01em; }
+  .badge {
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(168,85,247,0.18);
+    color: #d8b4fe;
+    border: 1px solid rgba(168,85,247,0.35);
+  }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px 14px; }
+  label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
+  input[type="text"], select {
+    background: rgba(12, 15, 24, 0.75);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    color: var(--fg);
+    padding: 7px 9px;
+    font-size: 13px;
+    outline: none;
+  }
+  input[type="text"]:focus, select:focus { border-color: var(--accent); }
+  input[type="range"] { width: 100%; accent-color: var(--accent); }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 0; }
+  .row-desc { font-size: 11.5px; color: var(--muted); }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .chip {
+    background: rgba(255,255,255,0.06);
+    border: 1px solid var(--border);
+    color: var(--fg);
+    border-radius: 6px;
+    padding: 4px 9px;
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  .chip:hover { border-color: var(--accent2); background: rgba(6,182,212,0.14); }
+  .chip.active { border-color: var(--accent); background: rgba(168,85,247,0.24); color: #fff; }
+  .switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px; color: var(--fg); }
+  .switch input { width: 16px; height: 16px; accent-color: var(--accent); }
+  .actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .btn {
+    background: linear-gradient(135deg, var(--accent), #7c3aed);
+    border: none;
+    color: #fff;
+    font-weight: 600;
+    font-size: 13px;
+    padding: 8px 16px;
+    border-radius: 8px;
+    cursor: pointer;
+  }
+  .btn:hover { filter: brightness(1.08); }
+  .status { font-size: 12px; color: var(--ok); min-height: 16px; }
+  code {
+    background: rgba(255,255,255,0.08);
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <div class="head">
+      <h3>Source &amp; Emulator Capture</h3>
+      <span class="badge">Live 15–60 FPS</span>
+    </div>
+    <div class="grid">
+      <label>Default Source
+        <select id="source">
+          <option value="capture">Window / Emulator Capture</option>
+          <option value="channel">Built-In Broadcast Channel</option>
+          <option value="media">Local Media Slideshow (mods/tv_media/)</option>
+          <option value="vsrf">VSRF Stream (tv_surface.shm)</option>
+        </select>
+      </label>
+      <label>Built-In Channel
+        <select id="channel">
+          <option value="synthwave">Vice City Synthwave</option>
+          <option value="smpte">SMPTE HD Test Card</option>
+          <option value="news">Leonida 24/7 News &amp; Weather</option>
+        </select>
+      </label>
+      <label>Window / Emulator Filter (substring)
+        <input id="window_filter" type="text" placeholder="e.g. PCSX2, RetroArch, PPSSPP, VLC, YouTube">
+      </label>
+      <label>Stream / Web URL (for companion player / VSRF)
+        <input id="stream_url" type="text" placeholder="https://www.youtube.com/watch?v=...">
+      </label>
+    </div>
+    <div class="chips" id="presetChips">
+      <button type="button" class="chip" data-filter="PCSX2">PCSX2 (PS2)</button>
+      <button type="button" class="chip" data-filter="RetroArch">RetroArch</button>
+      <button type="button" class="chip" data-filter="PPSSPP">PPSSPP (PSP)</button>
+      <button type="button" class="chip" data-filter="Dolphin">Dolphin</button>
+      <button type="button" class="chip" data-filter="RPCS3">RPCS3</button>
+      <button type="button" class="chip" data-filter="VLC">VLC</button>
+      <button type="button" class="chip" data-filter="YouTube">YouTube</button>
+      <button type="button" class="chip" data-filter="Twitch">Twitch</button>
+      <button type="button" class="chip" data-filter="Plex">Plex</button>
+      <button type="button" class="chip" data-filter="">Any Window</button>
+    </div>
+    <p class="row-desc" style="margin:8px 0 0;">
+      Drop <code>.png</code> / <code>.jpg</code> files into <code>&lt;game&gt;\mods\tv_media\</code> for local slideshows, or point any FFmpeg / mpv / CEF producer at <code>&lt;game&gt;\tv_surface.shm</code> (VSRF v1).
+    </p>
+  </div>
+
+  <div class="card">
+    <div class="head">
+      <h3>Picture, Quality &amp; Display</h3>
+    </div>
+    <div class="grid">
+      <label>Texture Resolution
+        <select id="resolution">
+          <option value="360p">640 × 360 (Fast / Low VRAM)</option>
+          <option value="540p">960 × 540 (Balanced)</option>
+          <option value="720p">1280 × 720 (HD 720p)</option>
+        </select>
+      </label>
+      <label>Target Capture FPS
+        <select id="fps">
+          <option value="15">15 FPS</option>
+          <option value="24">24 FPS</option>
+          <option value="30">30 FPS (Recommended)</option>
+          <option value="45">45 FPS</option>
+          <option value="60">60 FPS</option>
+        </select>
+      </label>
+      <label>Aspect Ratio Mode
+        <select id="aspect">
+          <option value="fit">Fit (Letterbox)</option>
+          <option value="fill">Fill (Crop)</option>
+          <option value="stretch">Stretch</option>
+        </select>
+      </label>
+      <label>Picture-in-Picture Fallback
+        <select id="pip">
+          <option value="off">Off (In-World TV Only)</option>
+          <option value="top_right">Top-Right Corner</option>
+          <option value="bottom_right">Bottom-Right Corner</option>
+          <option value="cinema">Cinema Wall (Center)</option>
+        </select>
+      </label>
+      <label>Slideshow Interval (seconds)
+        <select id="slideshow_secs">
+          <option value="0">Manual</option>
+          <option value="5">5 seconds</option>
+          <option value="10">10 seconds</option>
+          <option value="20">20 seconds</option>
+          <option value="60">60 seconds</option>
+        </select>
+      </label>
+      <label>Brightness (<span id="brightnessVal">100%</span>)
+        <input id="brightness" type="range" min="50" max="150" step="5" value="100">
+      </label>
+    </div>
+    <div style="margin-top:8px; display:flex; flex-wrap:wrap; gap:14px;">
+      <label class="switch"><input id="crt_scanlines" type="checkbox"> Retro CRT Scanlines</label>
+      <label class="switch"><input id="auto_lock" type="checkbox"> Auto-Lock Nearest TV on Start</label>
+      <label class="switch"><input id="enabled" type="checkbox"> Power TV On at Launch</label>
+    </div>
+  </div>
+
+  <div class="actions">
+    <span class="status" id="status"></span>
+    <button type="button" class="btn" id="saveBtn">Save Settings</button>
+  </div>
+</div>
+
+<script>
+(function () {
+  const $ = (id) => document.getElementById(id);
+  let loaded = {};
+
+  function syncChips() {
+    const cur = ($('window_filter').value || '').trim().toLowerCase();
+    document.querySelectorAll('#presetChips .chip').forEach((btn) => {
+      const f = (btn.dataset.filter || '').toLowerCase();
+      btn.classList.toggle('active', f === cur);
+    });
+  }
+
+  function applyConfig(cfg) {
+    loaded = cfg && typeof cfg === 'object' ? cfg : {};
+    const m = loaded.mod || {};
+    $('source').value = m.source || 'channel';
+    $('channel').value = m.channel || 'synthwave';
+    $('window_filter').value = m.window_filter || '';
+    $('stream_url').value = m.stream_url || '';
+    $('resolution').value = m.resolution || '540p';
+    $('fps').value = String(m.fps || 30);
+    $('aspect').value = m.aspect || 'fit';
+    $('pip').value = m.pip || 'off';
+    $('slideshow_secs').value = String(m.slideshow_secs ?? 10);
+    const br = Number(m.brightness ?? 100);
+    $('brightness').value = String(Math.max(50, Math.min(150, isNaN(br) ? 100 : br)));
+    $('brightnessVal').textContent = $('brightness').value + '%';
+    $('crt_scanlines').checked = m.crt_scanlines === true || m.crt_scanlines === 'true';
+    $('auto_lock').checked = m.auto_lock !== false && m.auto_lock !== 'false';
+    $('enabled').checked = m.enabled === true || m.enabled === 'true';
+    syncChips();
+  }
+
+  $('brightness').addEventListener('input', () => {
+    $('brightnessVal').textContent = $('brightness').value + '%';
+  });
+  $('window_filter').addEventListener('input', syncChips);
+  document.querySelectorAll('#presetChips .chip').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      $('window_filter').value = btn.dataset.filter || '';
+      if ($('window_filter').value) $('source').value = 'capture';
+      syncChips();
+    });
+  });
+
+  async function save() {
+    const next = Object.assign({}, loaded);
+    next.mod = Object.assign({}, loaded.mod || {}, {
+      enabled: $('enabled').checked,
+      source: $('source').value,
+      channel: $('channel').value,
+      window_filter: $('window_filter').value.trim(),
+      stream_url: $('stream_url').value.trim(),
+      resolution: $('resolution').value,
+      fps: Number($('fps').value),
+      aspect: $('aspect').value,
+      pip: $('pip').value,
+      slideshow_secs: Number($('slideshow_secs').value),
+      brightness: Number($('brightness').value),
+      crt_scanlines: $('crt_scanlines').checked,
+      auto_lock: $('auto_lock').checked,
+    });
+    if (window.viperMod && typeof window.viperMod.saveParsed === 'function') {
+      await window.viperMod.saveParsed(next);
+      $('status').textContent = 'Saved! Changes apply in-game.';
+      setTimeout(() => { $('status').textContent = ''; }, 2500);
+    }
+  }
+
+  $('saveBtn').addEventListener('click', save);
+
+  if (window.viperMod) {
+    window.viperMod.getParsed().then(applyConfig).catch(() => applyConfig({}));
+    if (typeof window.viperMod.onConfig === 'function') {
+      window.viperMod.onConfig(applyConfig);
+    }
+  } else {
+    applyConfig({});
+  }
+})();
+</script>
+</body>
+</html>

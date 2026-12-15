@@ -1,0 +1,689 @@
+//! Native RAGE9 double-buffered dynamic GPU texture (`SgaImage` ring) and PiP TXD bridge.
+//!
+//! Allocates two CPU-writable SRV-capable `SgaImage`s via GTA VI 1.0.2.1's `SgaImage_Create`
+//! (`mem_type=2, res_type=2, usage=0x108, cpu_flags=1, fmt=0x1C` RGBA8). Every frame update maps
+//! the back image via `SGA_IMAGE_MAP` (`0x05121690`, `map_flags=2`), blits RGBA pixels with
+//! aspect-ratio Fit/Fill/Stretch, brightness, and optional CRT scanlines, calls `SGA_IMAGE_UNMAP`
+//! (`0x04E8ABE0`) — which triggers GPU shadow upload on Vodka/LARP and direct D3D12 unmap on
+//! all supported runtimes — and flips front/back without touching any render-thread vtable hooks.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use viper::native_mesh::{plausible, SgaMapContext};
+use viper::native_vehicle::is_readable;
+use viper::textures::{ImageRect, RuntimeTexture, TextureDict};
+use viper::{Game, Result};
+use viper_rt::engine;
+use viper_rt::layout::game as g;
+use viper_rt::link::game_addr;
+
+/// Picture-in-Picture Scaleform image ID (high unique ID to avoid colliding with other mods).
+pub const TV_PIP_IMAGE_ID: u32 = 0x5456_0001;
+
+/// Resolution presets for the dynamic TV texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resolution {
+    R360p,
+    R540p,
+    R720p,
+}
+
+impl Resolution {
+    pub const fn dims(self) -> (u32, u32) {
+        match self {
+            Self::R360p => (640, 360),
+            Self::R540p => (960, 540),
+            Self::R720p => (1280, 720),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::R360p => "640x360 (Fast)",
+            Self::R540p => "960x540 (Balanced)",
+            Self::R720p => "1280x720 (HD 720p)",
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::R360p => "360p",
+            Self::R540p => "540p",
+            Self::R720p => "720p",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "360p" | "480p" | "low" | "fast" => Self::R360p,
+            "720p" | "hd" | "high" => Self::R720p,
+            _ => Self::R540p,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::R360p => Self::R540p,
+            Self::R540p => Self::R720p,
+            Self::R720p => Self::R360p,
+        }
+    }
+}
+
+/// How source frames of different aspect ratios fit inside the 16:9 TV texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AspectMode {
+    Fit,
+    Fill,
+    Stretch,
+}
+
+impl AspectMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fit => "Fit (Letterbox)",
+            Self::Fill => "Fill (Crop)",
+            Self::Stretch => "Stretch",
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Fit => "fit",
+            Self::Fill => "fill",
+            Self::Stretch => "stretch",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fill" | "crop" => Self::Fill,
+            "stretch" => Self::Stretch,
+            _ => Self::Fit,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Fit => Self::Fill,
+            Self::Fill => Self::Stretch,
+            Self::Stretch => Self::Fit,
+        }
+    }
+}
+
+/// Picture-in-Picture / floating screen layout (1920x1080 UI coordinates).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipMode {
+    Off,
+    TopRight,
+    BottomRight,
+    Cinema,
+}
+
+impl PipMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off (In-World TV Only)",
+            Self::TopRight => "Top-Right PiP",
+            Self::BottomRight => "Bottom-Right PiP",
+            Self::Cinema => "Cinema Wall (Center)",
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::TopRight => "top_right",
+            Self::BottomRight => "bottom_right",
+            Self::Cinema => "cinema",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "top_right" | "topright" | "tr" => Self::TopRight,
+            "bottom_right" | "bottomright" | "br" => Self::BottomRight,
+            "cinema" | "wall" | "center" => Self::Cinema,
+            _ => Self::Off,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::TopRight,
+            Self::TopRight => Self::BottomRight,
+            Self::BottomRight => Self::Cinema,
+            Self::Cinema => Self::Off,
+        }
+    }
+
+    pub const fn rect(self) -> Option<ImageRect> {
+        match self {
+            Self::Off => None,
+            Self::TopRight => Some(ImageRect {
+                x: 1384.0,
+                y: 36.0,
+                width: 496.0,
+                height: 279.0,
+            }),
+            Self::BottomRight => Some(ImageRect {
+                x: 1384.0,
+                y: 748.0,
+                width: 496.0,
+                height: 279.0,
+            }),
+            Self::Cinema => Some(ImageRect {
+                x: 320.0,
+                y: 180.0,
+                width: 1280.0,
+                height: 720.0,
+            }),
+        }
+    }
+}
+
+/// Picture post-processing parameters applied during frame blit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlitParams {
+    pub aspect: AspectMode,
+    /// Brightness percentage (`50..=150`, default `100`).
+    pub brightness_pct: u16,
+    /// Subtle retro CRT scanlines (darkens odd rows by ~22%).
+    pub crt_scanlines: bool,
+    /// Whether source pixels are BGRA (e.g. Win32 GDI / VSRF) instead of RGBA.
+    pub src_bgra: bool,
+}
+
+impl Default for BlitParams {
+    fn default() -> Self {
+        Self {
+            aspect: AspectMode::Fit,
+            brightness_pct: 100,
+            crt_scanlines: false,
+            src_bgra: false,
+        }
+    }
+}
+
+/// Computes `(dst_x0, dst_y0, dst_w, dst_h, src_x0, src_y0, src_w, src_h)` for `aspect`.
+pub fn compute_aspect_rects(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    aspect: AspectMode,
+) -> (u32, u32, u32, u32, u32, u32, u32, u32) {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return (0, 0, dst_w, dst_h, 0, 0, src_w, src_h);
+    }
+    match aspect {
+        AspectMode::Stretch => (0, 0, dst_w, dst_h, 0, 0, src_w, src_h),
+        AspectMode::Fit => {
+            // Preserve aspect inside dst with black bars.
+            let sw = src_w as u64;
+            let sh = src_h as u64;
+            let dw = dst_w as u64;
+            let dh = dst_h as u64;
+            if sw * dh >= dw * sh {
+                // Source is wider than destination -> pillar/letterbox top+bottom.
+                let out_h = ((dw * sh) / sw).clamp(1, dh) as u32;
+                let y0 = (dst_h - out_h) / 2;
+                (0, y0, dst_w, out_h, 0, 0, src_w, src_h)
+            } else {
+                // Source is taller -> pillarbox left+right.
+                let out_w = ((dh * sw) / sh).clamp(1, dw) as u32;
+                let x0 = (dst_w - out_w) / 2;
+                (x0, 0, out_w, dst_h, 0, 0, src_w, src_h)
+            }
+        }
+        AspectMode::Fill => {
+            // Preserve aspect filling entire dst by center-cropping src.
+            let sw = src_w as u64;
+            let sh = src_h as u64;
+            let dw = dst_w as u64;
+            let dh = dst_h as u64;
+            if sw * dh >= dw * sh {
+                // Source is wider -> crop left/right.
+                let crop_w = ((sh * dw) / dh).clamp(1, sw) as u32;
+                let sx0 = (src_w - crop_w) / 2;
+                (0, 0, dst_w, dst_h, sx0, 0, crop_w, src_h)
+            } else {
+                // Source is taller -> crop top/bottom.
+                let crop_h = ((sw * dh) / dw).clamp(1, sh) as u32;
+                let sy0 = (src_h - crop_h) / 2;
+                (0, 0, dst_w, dst_h, 0, sy0, src_w, crop_h)
+            }
+        }
+    }
+}
+
+/// Blits `src` (`src_w × src_h`, stride `src_stride` bytes, 4 bpp RGBA or BGRA) into `dst`
+/// (`dst_w × dst_h`, stride `dst_pitch` bytes, RGBA8) applying aspect fit/fill/stretch,
+/// brightness scaling, and optional CRT scanlines.
+pub fn blit_frame_rgba(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    dst_pitch: usize,
+    params: BlitParams,
+) {
+    if src_w == 0
+        || src_h == 0
+        || dst_w == 0
+        || dst_h == 0
+        || src_stride < (src_w as usize) * 4
+        || dst_pitch < (dst_w as usize) * 4
+    {
+        return;
+    }
+    let need_src = (src_h as usize - 1) * src_stride + (src_w as usize) * 4;
+    let need_dst = (dst_h as usize - 1) * dst_pitch + (dst_w as usize) * 4;
+    if src.len() < need_src || dst.len() < need_dst {
+        return;
+    }
+
+    let (dx0, dy0, dw, dh, sx0, sy0, sw, sh) =
+        compute_aspect_rects(src_w, src_h, dst_w, dst_h, params.aspect);
+    let br_num = (params.brightness_pct.clamp(50, 150) as u32 * 256) / 100;
+    let identity_scale = br_num == 256 && !params.crt_scanlines;
+
+    // Clear letterbox / pillarbox margins to opaque black.
+    if dy0 > 0 || dy0 + dh < dst_h || dx0 > 0 || dx0 + dw < dst_w {
+        for y in 0..dst_h as usize {
+            let row = &mut dst[y * dst_pitch..y * dst_pitch + (dst_w as usize) * 4];
+            if y < dy0 as usize || y >= (dy0 + dh) as usize {
+                for px in row.chunks_exact_mut(4) {
+                    px[0] = 0;
+                    px[1] = 0;
+                    px[2] = 0;
+                    px[3] = 255;
+                }
+            } else {
+                if dx0 > 0 {
+                    for px in row[..(dx0 as usize) * 4].chunks_exact_mut(4) {
+                        px[0] = 0;
+                        px[1] = 0;
+                        px[2] = 0;
+                        px[3] = 255;
+                    }
+                }
+                let right_start = ((dx0 + dw) as usize) * 4;
+                if right_start < row.len() {
+                    for px in row[right_start..].chunks_exact_mut(4) {
+                        px[0] = 0;
+                        px[1] = 0;
+                        px[2] = 0;
+                        px[3] = 255;
+                    }
+                }
+            }
+        }
+    }
+
+    // Fast path: exact 1:1 size, RGBA, 100% brightness, no scanlines.
+    if identity_scale && !params.src_bgra && sw == dw && sh == dh && sx0 == 0 && sy0 == 0 {
+        let copy_bytes = (dw as usize) * 4;
+        for y in 0..dh as usize {
+            let s_off = y * src_stride;
+            let d_off = (dy0 as usize + y) * dst_pitch + (dx0 as usize) * 4;
+            dst[d_off..d_off + copy_bytes].copy_from_slice(&src[s_off..s_off + copy_bytes]);
+        }
+        return;
+    }
+
+    // Precompute X source offsets for inner loop speed.
+    let step_x = ((sw as u64) << 16) / (dw.max(1) as u64);
+    let step_y = ((sh as u64) << 16) / (dh.max(1) as u64);
+    let mut x_map = Vec::with_capacity(dw as usize);
+    for x in 0..dw as u64 {
+        let sx = sx0 + (((x * step_x) >> 16) as u32).min(sw.saturating_sub(1));
+        x_map.push((sx as usize) * 4);
+    }
+
+    for y in 0..dh as u64 {
+        let sy = sy0 + (((y * step_y) >> 16) as u32).min(sh.saturating_sub(1));
+        let s_row = &src[(sy as usize) * src_stride..];
+        let dy = (dy0 as usize) + (y as usize);
+        let d_row = &mut dst[dy * dst_pitch + (dx0 as usize) * 4..];
+
+        let row_mul = if params.crt_scanlines && (dy & 1) == 1 {
+            (br_num * 198) >> 8
+        } else {
+            br_num
+        };
+
+        if row_mul == 256 {
+            if params.src_bgra {
+                for (i, &so) in x_map.iter().enumerate() {
+                    let di = i * 4;
+                    d_row[di] = s_row[so + 2];
+                    d_row[di + 1] = s_row[so + 1];
+                    d_row[di + 2] = s_row[so];
+                    d_row[di + 3] = 255;
+                }
+            } else {
+                for (i, &so) in x_map.iter().enumerate() {
+                    let di = i * 4;
+                    d_row[di] = s_row[so];
+                    d_row[di + 1] = s_row[so + 1];
+                    d_row[di + 2] = s_row[so + 2];
+                    d_row[di + 3] = 255;
+                }
+            }
+        } else if params.src_bgra {
+            for (i, &so) in x_map.iter().enumerate() {
+                let di = i * 4;
+                d_row[di] = (((s_row[so + 2] as u32 * row_mul) >> 8).min(255)) as u8;
+                d_row[di + 1] = (((s_row[so + 1] as u32 * row_mul) >> 8).min(255)) as u8;
+                d_row[di + 2] = (((s_row[so] as u32 * row_mul) >> 8).min(255)) as u8;
+                d_row[di + 3] = 255;
+            }
+        } else {
+            for (i, &so) in x_map.iter().enumerate() {
+                let di = i * 4;
+                d_row[di] = (((s_row[so] as u32 * row_mul) >> 8).min(255)) as u8;
+                d_row[di + 1] = (((s_row[so + 1] as u32 * row_mul) >> 8).min(255)) as u8;
+                d_row[di + 2] = (((s_row[so + 2] as u32 * row_mul) >> 8).min(255)) as u8;
+                d_row[di + 3] = 255;
+            }
+        }
+    }
+}
+
+/// Double-buffered native RAGE9 GPU texture pair + optional Scaleform PiP TXD bridge.
+pub struct TvGpuSurface {
+    imgs: [usize; 2],
+    front: usize,
+    width: u32,
+    height: u32,
+    uploads: u64,
+    pip_rt: Option<RuntimeTexture>,
+    pip_orig_tex: Option<(TextureDict, usize)>,
+    pip_shown: bool,
+}
+
+impl TvGpuSurface {
+    pub const fn new() -> Self {
+        Self {
+            imgs: [0, 0],
+            front: 0,
+            width: 0,
+            height: 0,
+            uploads: 0,
+            pip_rt: None,
+            pip_orig_tex: None,
+            pip_shown: false,
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        plausible(self.imgs[0]) && plausible(self.imgs[1])
+    }
+
+    pub fn front_image(&self) -> usize {
+        self.imgs[self.front]
+    }
+
+    pub fn front_view(&self) -> usize {
+        let img = self.front_image();
+        if plausible(img) && is_readable(img, 0x30) {
+            unsafe { core::ptr::read_unaligned((img + 0x28) as *const usize) }
+        } else {
+            0
+        }
+    }
+
+    pub fn dims(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn uploads(&self) -> u64 {
+        self.uploads
+    }
+
+    /// Ensures the double-buffered native `SgaImage` ring is allocated at `res`.
+    pub fn ensure(&mut self, res: Resolution) -> bool {
+        let (w, h) = res.dims();
+        if self.is_ready() && self.width == w && self.height == h {
+            return true;
+        }
+        self.release_images();
+
+        type FnDescInit = unsafe extern "C" fn(*mut u8, u8, u16, u16, u8, u8, u8, u16, u8) -> bool;
+        type FnImgCreate = unsafe extern "C" fn(
+            u64,
+            *const u8,
+            i32,
+            i32,
+            *const u8,
+            u32,
+            u8,
+            *const u8,
+            *const i32,
+            *mut u8,
+        ) -> usize;
+
+        unsafe {
+            let desc_init: FnDescInit = core::mem::transmute(game_addr(g::SGA_IMAGE_DESC_INIT.rva));
+            let img_create: FnImgCreate = core::mem::transmute(game_addr(g::SGA_IMAGE_CREATE.rva));
+            let mut desc = [0u8; 14];
+            desc_init(desc.as_mut_ptr(), 0, 0, 0, 1, 0, 255, 1, 1);
+            desc[0..2].copy_from_slice(&(w as u16).to_le_bytes());
+            desc[2..4].copy_from_slice(&(h as u16).to_le_bytes());
+            desc[7] = 0x1C; // DXGI_FORMAT_R8G8B8A8_UNORM
+            desc[8] = 0;
+            let zero16 = [0u8; 16];
+
+            let make_one = || -> usize {
+                img_create(
+                    0,
+                    desc.as_ptr(),
+                    2,    // mem_type = 2 (CPU-writable linear)
+                    2,    // res_type = 2 (Texture2D)
+                    core::ptr::null(),
+                    0x108, // usage = SRV | COPY_DST (verified live with valid +0x28 SRV + map)
+                    1,     // cpu_flags = 1
+                    zero16.as_ptr(),
+                    core::ptr::null(),
+                    core::ptr::null_mut(),
+                )
+            };
+
+            let a = make_one();
+            let b = make_one();
+            if !plausible(a) || !plausible(b) {
+                viper::log!("in-game-tv: SgaImage_Create failed ({w}x{h}: a={a:#x} b={b:#x})");
+                if plausible(a) {
+                    Self::release_one(a);
+                }
+                if plausible(b) {
+                    Self::release_one(b);
+                }
+                return false;
+            }
+            let va = core::ptr::read_unaligned((a + 0x28) as *const usize);
+            let vb = core::ptr::read_unaligned((b + 0x28) as *const usize);
+            let da = core::ptr::read_unaligned((a + 0x20) as *const usize);
+            let db = core::ptr::read_unaligned((b + 0x20) as *const usize);
+            if !plausible(va) || !plausible(vb) || !plausible(da) || !plausible(db) {
+                viper::log!(
+                    "in-game-tv: SgaImage missing view/d3d (a={a:#x} va={va:#x} da={da:#x}, b={b:#x} vb={vb:#x} db={db:#x})"
+                );
+                Self::release_one(a);
+                Self::release_one(b);
+                return false;
+            }
+            self.imgs = [a, b];
+            self.front = 0;
+            self.width = w;
+            self.height = h;
+            viper::log!(
+                "in-game-tv: native SgaImage double-buffer ready ({w}x{h} front={a:#x} view={va:#x} back={b:#x} view={vb:#x})"
+            );
+            true
+        }
+    }
+
+    /// Uploads a frame into the back `SgaImage` via `SGA_IMAGE_MAP` / `SGA_IMAGE_UNMAP` and
+    /// flips `front`. Returns `true` if a new front image is ready to bind.
+    pub fn upload_frame(
+        &mut self,
+        src: &[u8],
+        src_w: u32,
+        src_h: u32,
+        src_stride: usize,
+        params: BlitParams,
+    ) -> bool {
+        if !self.is_ready() {
+            return false;
+        }
+        let back_idx = self.front ^ 1;
+        let back_img = self.imgs[back_idx];
+        let d3d = if is_readable(back_img, 0x28) {
+            unsafe { core::ptr::read_unaligned((back_img + 0x20) as *const usize) }
+        } else {
+            0
+        };
+        if !plausible(d3d) {
+            return false;
+        }
+
+        unsafe {
+            let sga_map: unsafe extern "C" fn(*mut SgaMapContext) -> bool =
+                core::mem::transmute(game_addr(g::SGA_IMAGE_MAP.rva));
+            let sga_unmap: unsafe extern "C" fn(*mut SgaMapContext) =
+                core::mem::transmute(game_addr(g::SGA_IMAGE_UNMAP.rva));
+            let mut ctx = SgaMapContext::for_write(back_img);
+            if !sga_map(&mut ctx) {
+                return false;
+            }
+            let mp = ctx.mapped_ptr as usize;
+            let pitch = ctx.row_pitch as usize;
+            let need = (self.height as usize).saturating_sub(1) * pitch + (self.width as usize) * 4;
+            let ok = plausible(mp) && pitch >= (self.width as usize) * 4 && need > 0;
+            if ok {
+                let dst = core::slice::from_raw_parts_mut(ctx.mapped_ptr, need);
+                blit_frame_rgba(
+                    src,
+                    src_w,
+                    src_h,
+                    src_stride,
+                    dst,
+                    self.width,
+                    self.height,
+                    pitch,
+                    params,
+                );
+            }
+            sga_unmap(&mut ctx);
+            if ok {
+                self.front = back_idx;
+                self.uploads = self.uploads.wrapping_add(1);
+                if self.uploads == 1 {
+                    viper::log!(
+                        "in-game-tv: first GPU frame uploaded ({}x{} <- {}x{}, pitch={}, img={back_img:#x})",
+                        self.width,
+                        self.height,
+                        src_w,
+                        src_h,
+                        pitch
+                    );
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    /// Updates the Scaleform Picture-in-Picture overlay to display the current live `front_image`.
+    pub fn sync_pip(&mut self, g: &Game<'_>, mode: PipMode, active: bool) -> Result<()> {
+        let Some(rect) = mode.rect().filter(|_| active && self.is_ready()) else {
+            self.hide_pip(g);
+            return Ok(());
+        };
+        if self.pip_rt.is_none() {
+            let seed = vec![0u8; 4 * 4 * 4];
+            if let Ok(rt) = g.create_texture("viper_in_game_tv_pip", 4, 4, &seed) {
+                self.pip_rt = Some(rt);
+            }
+        }
+        let Some(rt) = self.pip_rt else {
+            return Ok(());
+        };
+        if !rt.is_ready(g) {
+            return Ok(());
+        }
+        let Some(dict) = rt.dict(g) else {
+            return Ok(());
+        };
+        let d_ptr = engine::txd_dict(dict.slot());
+        if !plausible(d_ptr) {
+            return Ok(());
+        }
+        let entries = unsafe { engine::txd_entries(d_ptr) };
+        let Some(&(tex_hash, _)) = entries.first() else {
+            return Ok(());
+        };
+        let prev = unsafe { engine::txd_set(d_ptr, 0, self.front_image()) };
+        if self.pip_orig_tex.is_none() {
+            self.pip_orig_tex = Some((dict, prev));
+        }
+        if !self.pip_shown {
+            let _ = g.show_image(TV_PIP_IMAGE_ID, dict, tex_hash, rect);
+            self.pip_shown = true;
+        } else {
+            // Re-issue show_image if rect changed.
+            let _ = g.show_image(TV_PIP_IMAGE_ID, dict, tex_hash, rect);
+        }
+        Ok(())
+    }
+
+    pub fn hide_pip(&mut self, g: &Game<'_>) {
+        if self.pip_shown {
+            g.hide_image(TV_PIP_IMAGE_ID);
+            self.pip_shown = false;
+        }
+        if let Some((dict, orig)) = self.pip_orig_tex.take() {
+            let d_ptr = engine::txd_dict(dict.slot());
+            if plausible(d_ptr) {
+                unsafe { engine::txd_set(d_ptr, 0, orig) };
+            }
+        }
+    }
+
+    pub fn shutdown(&mut self, g: &Game<'_>) {
+        self.hide_pip(g);
+        if let Some(rt) = self.pip_rt.take() {
+            rt.release(g);
+        }
+        self.release_images();
+    }
+
+    fn release_images(&mut self) {
+        for slot in &mut self.imgs {
+            let p = *slot;
+            *slot = 0;
+            if plausible(p) {
+                Self::release_one(p);
+            }
+        }
+        self.width = 0;
+        self.height = 0;
+        self.front = 0;
+    }
+
+    fn release_one(img: usize) {
+        type FnImgRelease = unsafe extern "C" fn(usize);
+        unsafe {
+            let rel: FnImgRelease = core::mem::transmute(game_addr(g::SGA_IMAGE_RELEASE.rva));
+            rel(img);
+        }
+    }
+}

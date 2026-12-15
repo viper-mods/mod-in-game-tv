@@ -1,0 +1,899 @@
+//! Live desktop & emulator window capture (PCSX2, RetroArch, PPSSPP, Dolphin, RPCS3, VLC,
+//! browsers, or any visible Windows application).
+//!
+//! Uses 100% dynamic PEB-resolved Win32 APIs (`kernel32.dll`, `user32.dll`, `gdi32.dll`) so the
+//! compiled DLL keeps a strictly empty PE import table (`imports = 0`). Frame capture runs on a
+//! dedicated background thread using `PrintWindow(PW_RENDERFULLCONTENT)` with `BitBlt` fallback
+//! and `StretchBlt(HALFTONE)` scaling into a double-buffered BGRA staging slot — the game thread
+//! never blocks on GDI or compositor calls.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// High-level category for prioritising emulators and media players at the top of the window list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowCategory {
+    Emulator,
+    MediaPlayer,
+    Browser,
+    Other,
+}
+
+impl WindowCategory {
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Emulator => "EMU",
+            Self::MediaPlayer => "MEDIA",
+            Self::Browser => "WEB",
+            Self::Other => "APP",
+        }
+    }
+}
+
+/// One visible capturable desktop window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowEntry {
+    pub hwnd: usize,
+    pub title: String,
+    pub class_name: String,
+    pub category: WindowCategory,
+    /// Higher score sorts first in the picker.
+    pub priority: u16,
+}
+
+impl WindowEntry {
+    pub fn display_label(&self) -> String {
+        let max_chars = 38;
+        let mut short = String::new();
+        for (i, ch) in self.title.chars().enumerate() {
+            if i >= max_chars {
+                short.push_str("...");
+                break;
+            }
+            short.push(ch);
+        }
+        alloc::format!("[{}] {}", self.category.tag(), short)
+    }
+}
+
+/// Captured BGRA8 frame (top-down, tightly packed `width * 4` stride).
+#[derive(Clone, Debug, Default)]
+pub struct CapturedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub seq: u64,
+    pub bgra: Vec<u8>,
+}
+
+const EMULATOR_PATTERNS: &[&str] = &[
+    "pcsx2",
+    "retroarch",
+    "ppsspp",
+    "dolphin",
+    "rpcs3",
+    "duckstation",
+    "ryujinx",
+    "yuzu",
+    "sudachi",
+    "eden",
+    "cemu",
+    "xemu",
+    "xenia",
+    "mgba",
+    "melonds",
+    "bizhawk",
+    "flycast",
+    "snes9x",
+    "project64",
+    "citra",
+    "azahar",
+    "lime3ds",
+    "scummvm",
+    "dosbox",
+    "mednafen",
+    "ares",
+    "bsnes",
+    "mesen",
+    "vita3k",
+    "vice city stories",
+    "liberty city stories",
+];
+
+const MEDIA_PATTERNS: &[&str] = &[
+    "vlc media player",
+    "vlc",
+    "mpv",
+    "mpc-hc",
+    "mpc-be",
+    "media player classic",
+    "potplayer",
+    "kodi",
+    "plex",
+    "jellyfin",
+    "stremio",
+    "windows media player",
+    "movies & tv",
+];
+
+const BROWSER_PATTERNS: &[&str] = &[
+    "youtube",
+    "twitch",
+    "netflix",
+    "crunchyroll",
+    "prime video",
+    "disney+",
+    "hulu",
+    "vimeo",
+    "google chrome",
+    "microsoft edge",
+    "mozilla firefox",
+    "brave",
+    "opera",
+    "vivaldi",
+    "obs studio",
+];
+
+const IGNORE_TITLE_EXACT: &[&str] = &[
+    "",
+    "program manager",
+    "windows input experience",
+    "msctfime ui",
+    "default ime",
+    "settings",
+];
+
+const IGNORE_TITLE_CONTAINS: &[&str] = &[
+    "grand theft auto vi",
+    "gta vi",
+    "gta6",
+    "victory",
+    "nvidia geforce overlay",
+    "amd software",
+];
+
+const IGNORE_CLASSES: &[&str] = &[
+    "progman",
+    "workerw",
+    "shell_traywnd",
+    "shell_secondarytraywnd",
+    "windows.ui.core.corewindow",
+    "dv2controlhost",
+];
+
+/// Classifies a window title/class and computes a priority score (`None` if it should be hidden).
+pub fn classify_window(title: &str, class_name: &str) -> Option<(WindowCategory, u16)> {
+    let t = title.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let tl = t.to_ascii_lowercase();
+    let cl = class_name.trim().to_ascii_lowercase();
+
+    if IGNORE_TITLE_EXACT.iter().any(|&ex| tl == ex) {
+        return None;
+    }
+    if IGNORE_CLASSES.iter().any(|&c| cl == c) {
+        return None;
+    }
+    if IGNORE_TITLE_CONTAINS.iter().any(|&pat| tl.contains(pat)) {
+        return None;
+    }
+
+    for (idx, pat) in EMULATOR_PATTERNS.iter().enumerate() {
+        if tl.contains(pat) || cl.contains(pat) {
+            return Some((WindowCategory::Emulator, 900u16.saturating_sub(idx as u16)));
+        }
+    }
+    for (idx, pat) in MEDIA_PATTERNS.iter().enumerate() {
+        if tl.contains(pat) || cl.contains(pat) {
+            return Some((WindowCategory::MediaPlayer, 700u16.saturating_sub(idx as u16)));
+        }
+    }
+    for (idx, pat) in BROWSER_PATTERNS.iter().enumerate() {
+        if tl.contains(pat) || cl.contains(pat) {
+            return Some((WindowCategory::Browser, 500u16.saturating_sub(idx as u16)));
+        }
+    }
+    Some((WindowCategory::Other, 100))
+}
+
+/// Sorts discovered windows with optional substring filter boosting matches to the top.
+pub fn rank_windows(mut entries: Vec<WindowEntry>, filter: &str) -> Vec<WindowEntry> {
+    let fl = filter.trim().to_ascii_lowercase();
+    if !fl.is_empty() {
+        for e in &mut entries {
+            let tl = e.title.to_ascii_lowercase();
+            let cl = e.class_name.to_ascii_lowercase();
+            if tl.contains(&fl) || cl.contains(&fl) {
+                e.priority = e.priority.saturating_add(1000);
+            }
+        }
+    }
+    entries.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    entries
+}
+
+/// Finds the best window matching `filter` (or highest-priority emulator/media window if filter is empty).
+pub fn pick_best_window<'a>(entries: &'a [WindowEntry], filter: &str) -> Option<&'a WindowEntry> {
+    let fl = filter.trim().to_ascii_lowercase();
+    if !fl.is_empty() {
+        entries.iter().find(|e| {
+            e.title.to_ascii_lowercase().contains(&fl)
+                || e.class_name.to_ascii_lowercase().contains(&fl)
+        })
+    } else {
+        entries.first()
+    }
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+mod win_impl {
+    use super::*;
+    use alloc::boxed::Box;
+    use alloc::string::ToString;
+    use alloc::vec;
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    use viper_rt::sys::{self, Mutex, WidePath};
+    use viper_rt::win32;
+
+    type Hwnd = *mut c_void;
+    type Hdc = *mut c_void;
+    type Hbitmap = *mut c_void;
+    type Hgdiobj = *mut c_void;
+    type Handle = *mut c_void;
+    type EnumWindowsProc = unsafe extern "system" fn(Hwnd, isize) -> i32;
+    type ThreadProc = unsafe extern "system" fn(*mut c_void) -> u32;
+
+    const PW_RENDERFULLCONTENT: u32 = 2;
+    const SRCCOPY: u32 = 0x00CC_0020;
+    const HALFTONE: i32 = 4;
+    const DIB_RGB_COLORS: u32 = 0;
+    const BI_RGB: u32 = 0;
+    const INFINITE_WAIT: u32 = 1500;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct BitmapInfoHeader {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct BitmapInfo {
+        bmi_header: BitmapInfoHeader,
+        bmi_colors: [u32; 3],
+    }
+
+    struct CaptureApis {
+        // kernel32
+        create_thread: unsafe extern "system" fn(
+            *mut c_void,
+            usize,
+            ThreadProc,
+            *mut c_void,
+            u32,
+            *mut u32,
+        ) -> Handle,
+        wait_for_single_object: unsafe extern "system" fn(Handle, u32) -> u32,
+        close_handle: unsafe extern "system" fn(Handle) -> i32,
+        sleep: unsafe extern "system" fn(u32),
+        // user32
+        enum_windows: unsafe extern "system" fn(EnumWindowsProc, isize) -> i32,
+        is_window: unsafe extern "system" fn(Hwnd) -> i32,
+        is_window_visible: unsafe extern "system" fn(Hwnd) -> i32,
+        is_iconic: unsafe extern "system" fn(Hwnd) -> i32,
+        get_window_text_w: unsafe extern "system" fn(Hwnd, *mut u16, i32) -> i32,
+        get_class_name_w: unsafe extern "system" fn(Hwnd, *mut u16, i32) -> i32,
+        get_client_rect: unsafe extern "system" fn(Hwnd, *mut Rect) -> i32,
+        get_window_thread_process_id: unsafe extern "system" fn(Hwnd, *mut u32) -> u32,
+        print_window: unsafe extern "system" fn(Hwnd, Hdc, u32) -> i32,
+        get_dc: unsafe extern "system" fn(Hwnd) -> Hdc,
+        release_dc: unsafe extern "system" fn(Hwnd, Hdc) -> i32,
+        // gdi32
+        create_compatible_dc: unsafe extern "system" fn(Hdc) -> Hdc,
+        delete_dc: unsafe extern "system" fn(Hdc) -> i32,
+        create_compatible_bitmap: unsafe extern "system" fn(Hdc, i32, i32) -> Hbitmap,
+        create_dib_section: unsafe extern "system" fn(
+            Hdc,
+            *const BitmapInfo,
+            u32,
+            *mut *mut c_void,
+            Handle,
+            u32,
+        ) -> Hbitmap,
+        select_object: unsafe extern "system" fn(Hdc, Hgdiobj) -> Hgdiobj,
+        delete_object: unsafe extern "system" fn(Hgdiobj) -> i32,
+        bit_blt: unsafe extern "system" fn(Hdc, i32, i32, i32, i32, Hdc, i32, i32, u32) -> i32,
+        stretch_blt: unsafe extern "system" fn(
+            Hdc,
+            i32,
+            i32,
+            i32,
+            i32,
+            Hdc,
+            i32,
+            i32,
+            i32,
+            i32,
+            u32,
+        ) -> i32,
+        set_stretch_blt_mode: unsafe extern "system" fn(Hdc, i32) -> i32,
+    }
+
+    unsafe fn ensure_module(name: &str, ansi: &[u8]) -> Option<*const u8> {
+        if let Some(m) = win32::find_module(name) {
+            return Some(m);
+        }
+        let wp = WidePath::join(&[], name);
+        let _ = sys::load_library(&wp, Some(ansi));
+        win32::find_module(name)
+    }
+
+    unsafe fn resolve_fn<T: Copy>(base: *const u8, name: &str) -> Option<T> {
+        let p = win32::find_export(base, name)?;
+        Some(core::mem::transmute_copy::<*const c_void, T>(&p))
+    }
+
+    fn resolve_apis() -> Option<CaptureApis> {
+        unsafe {
+            let k32 = ensure_module("kernel32.dll", b"kernel32.dll\0")?;
+            let u32_mod = ensure_module("user32.dll", b"user32.dll\0")?;
+            let g32 = ensure_module("gdi32.dll", b"gdi32.dll\0")?;
+            Some(CaptureApis {
+                create_thread: resolve_fn(k32, "CreateThread")?,
+                wait_for_single_object: resolve_fn(k32, "WaitForSingleObject")?,
+                close_handle: resolve_fn(k32, "CloseHandle")?,
+                sleep: resolve_fn(k32, "Sleep")?,
+                enum_windows: resolve_fn(u32_mod, "EnumWindows")?,
+                is_window: resolve_fn(u32_mod, "IsWindow")?,
+                is_window_visible: resolve_fn(u32_mod, "IsWindowVisible")?,
+                is_iconic: resolve_fn(u32_mod, "IsIconic")?,
+                get_window_text_w: resolve_fn(u32_mod, "GetWindowTextW")?,
+                get_class_name_w: resolve_fn(u32_mod, "GetClassNameW")?,
+                get_client_rect: resolve_fn(u32_mod, "GetClientRect")?,
+                get_window_thread_process_id: resolve_fn(u32_mod, "GetWindowThreadProcessId")?,
+                print_window: resolve_fn(u32_mod, "PrintWindow")?,
+                get_dc: resolve_fn(u32_mod, "GetDC")?,
+                release_dc: resolve_fn(u32_mod, "ReleaseDC")?,
+                create_compatible_dc: resolve_fn(g32, "CreateCompatibleDC")?,
+                delete_dc: resolve_fn(g32, "DeleteDC")?,
+                create_compatible_bitmap: resolve_fn(g32, "CreateCompatibleBitmap")?,
+                create_dib_section: resolve_fn(g32, "CreateDIBSection")?,
+                select_object: resolve_fn(g32, "SelectObject")?,
+                delete_object: resolve_fn(g32, "DeleteObject")?,
+                bit_blt: resolve_fn(g32, "BitBlt")?,
+                stretch_blt: resolve_fn(g32, "StretchBlt")?,
+                set_stretch_blt_mode: resolve_fn(g32, "SetStretchBltMode")?,
+            })
+        }
+    }
+
+    struct EnumCtx<'a> {
+        apis: &'a CaptureApis,
+        self_pid: u32,
+        out: Vec<WindowEntry>,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: Hwnd, lparam: isize) -> i32 {
+        let ctx = &mut *(lparam as *mut EnumCtx<'_>);
+        if hwnd.is_null() {
+            return 1;
+        }
+        if (ctx.apis.is_window_visible)(hwnd) == 0 {
+            return 1;
+        }
+        let mut pid = 0u32;
+        (ctx.apis.get_window_thread_process_id)(hwnd, &mut pid);
+        if pid != 0 && pid == ctx.self_pid {
+            return 1;
+        }
+        // Require a non-trivial client area (unless minimized, which we still allow listing).
+        let iconic = (ctx.apis.is_iconic)(hwnd) != 0;
+        let mut rect = Rect::default();
+        if !iconic && (ctx.apis.get_client_rect)(hwnd, &mut rect) != 0 {
+            let cw = rect.right - rect.left;
+            let ch = rect.bottom - rect.top;
+            if cw < 120 || ch < 80 {
+                return 1;
+            }
+        }
+        let mut tbuf = [0u16; 256];
+        let tlen = (ctx.apis.get_window_text_w)(hwnd, tbuf.as_mut_ptr(), tbuf.len() as i32);
+        if tlen <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&tbuf[..tlen as usize]);
+        let mut cbuf = [0u16; 128];
+        let clen = (ctx.apis.get_class_name_w)(hwnd, cbuf.as_mut_ptr(), cbuf.len() as i32);
+        let class_name = if clen > 0 {
+            String::from_utf16_lossy(&cbuf[..clen as usize])
+        } else {
+            String::new()
+        };
+
+        if let Some((category, priority)) = classify_window(&title, &class_name) {
+            ctx.out.push(WindowEntry {
+                hwnd: hwnd as usize,
+                title,
+                class_name,
+                category,
+                priority,
+            });
+        }
+        if ctx.out.len() >= 128 {
+            return 0;
+        }
+        1
+    }
+
+    pub fn list_windows(filter: &str) -> Vec<WindowEntry> {
+        let Some(apis) = resolve_apis() else {
+            return Vec::new();
+        };
+        let mut ctx = EnumCtx {
+            apis: &apis,
+            self_pid: win32::current_process_id(),
+            out: Vec::new(),
+        };
+        unsafe {
+            (apis.enum_windows)(enum_cb, &mut ctx as *mut EnumCtx<'_> as isize);
+        }
+        rank_windows(ctx.out, filter)
+    }
+
+    struct SharedState {
+        apis: CaptureApis,
+        stop: AtomicBool,
+        target_hwnd: AtomicUsize,
+        target_w: AtomicU32,
+        target_h: AtomicU32,
+        target_fps: AtomicU32,
+        target_alive: AtomicBool,
+        seq: AtomicU64,
+        latest: Mutex<CapturedFrame>,
+    }
+
+    /// Background window capture thread controller.
+    pub struct WindowCapturer {
+        shared: *mut SharedState,
+        thread: Handle,
+        active_title: String,
+    }
+
+    // SAFETY: only accessed from the game thread via `&mut self`; `shared` uses atomics & `Mutex`.
+    unsafe impl Send for WindowCapturer {}
+
+    impl WindowCapturer {
+        pub fn new() -> Self {
+            Self {
+                shared: core::ptr::null_mut(),
+                thread: core::ptr::null_mut(),
+                active_title: String::new(),
+            }
+        }
+
+        pub fn start(
+            &mut self,
+            hwnd: usize,
+            title: &str,
+            width: u32,
+            height: u32,
+            fps: u32,
+        ) -> bool {
+            self.active_title = title.to_string();
+            let fps = fps.clamp(5, 60);
+            let width = width.clamp(160, 1280);
+            let height = height.clamp(90, 720);
+
+            if !self.shared.is_null() {
+                unsafe {
+                    let s = &*self.shared;
+                    s.target_hwnd.store(hwnd, Ordering::Release);
+                    s.target_w.store(width, Ordering::Release);
+                    s.target_h.store(height, Ordering::Release);
+                    s.target_fps.store(fps, Ordering::Release);
+                    s.target_alive.store(true, Ordering::Release);
+                }
+                return true;
+            }
+
+            let Some(apis) = resolve_apis() else {
+                return false;
+            };
+            let create_thread = apis.create_thread;
+            let shared = Box::into_raw(Box::new(SharedState {
+                apis,
+                stop: AtomicBool::new(false),
+                target_hwnd: AtomicUsize::new(hwnd),
+                target_w: AtomicU32::new(width),
+                target_h: AtomicU32::new(height),
+                target_fps: AtomicU32::new(fps),
+                target_alive: AtomicBool::new(true),
+                seq: AtomicU64::new(0),
+                latest: Mutex::new(CapturedFrame::default()),
+            }));
+            let h = unsafe {
+                create_thread(
+                    core::ptr::null_mut(),
+                    0,
+                    capture_thread_main,
+                    shared as *mut c_void,
+                    0,
+                    core::ptr::null_mut(),
+                )
+            };
+            if h.is_null() {
+                unsafe {
+                    drop(Box::from_raw(shared));
+                }
+                return false;
+            }
+            self.shared = shared;
+            self.thread = h;
+            true
+        }
+
+        pub fn update_params(&mut self, width: u32, height: u32, fps: u32) {
+            if !self.shared.is_null() {
+                unsafe {
+                    let s = &*self.shared;
+                    s.target_w.store(width.clamp(160, 1280), Ordering::Release);
+                    s.target_h.store(height.clamp(90, 720), Ordering::Release);
+                    s.target_fps.store(fps.clamp(5, 60), Ordering::Release);
+                }
+            }
+        }
+
+        pub fn stop(&mut self) {
+            if self.shared.is_null() {
+                return;
+            }
+            unsafe {
+                let s = &*self.shared;
+                s.stop.store(true, Ordering::Release);
+                if !self.thread.is_null() {
+                    (s.apis.wait_for_single_object)(self.thread, INFINITE_WAIT);
+                    (s.apis.close_handle)(self.thread);
+                    self.thread = core::ptr::null_mut();
+                }
+                drop(Box::from_raw(self.shared));
+                self.shared = core::ptr::null_mut();
+            }
+        }
+
+        pub fn is_running(&self) -> bool {
+            !self.shared.is_null()
+        }
+
+        pub fn target_hwnd(&self) -> usize {
+            if self.shared.is_null() {
+                0
+            } else {
+                unsafe { (*self.shared).target_hwnd.load(Ordering::Acquire) }
+            }
+        }
+
+        pub fn target_title(&self) -> &str {
+            &self.active_title
+        }
+
+        pub fn target_alive(&self) -> bool {
+            if self.shared.is_null() {
+                false
+            } else {
+                unsafe { (*self.shared).target_alive.load(Ordering::Acquire) }
+            }
+        }
+
+        /// Copies the newest captured BGRA frame into `out` if `seq > last_seq`.
+        pub fn poll_frame(&mut self, last_seq: u64, out: &mut CapturedFrame) -> bool {
+            if self.shared.is_null() {
+                return false;
+            }
+            let s = unsafe { &*self.shared };
+            let seq = s.seq.load(Ordering::Acquire);
+            if seq == 0 || seq == last_seq {
+                return false;
+            }
+            let guard = s.latest.lock();
+            if guard.seq == 0 || guard.seq == last_seq || guard.bgra.is_empty() {
+                return false;
+            }
+            out.width = guard.width;
+            out.height = guard.height;
+            out.seq = guard.seq;
+            out.bgra.clear();
+            out.bgra.extend_from_slice(&guard.bgra);
+            true
+        }
+    }
+
+    impl Drop for WindowCapturer {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    unsafe extern "system" fn capture_thread_main(param: *mut c_void) -> u32 {
+        let s = &*(param as *const SharedState);
+        let apis = &s.apis;
+
+        let mut dst_dc: Hdc = core::ptr::null_mut();
+        let mut dst_bmp: Hbitmap = core::ptr::null_mut();
+        let mut dst_bits: *mut u8 = core::ptr::null_mut();
+        let mut dst_w = 0u32;
+        let mut dst_h = 0u32;
+
+        let mut src_dc: Hdc = core::ptr::null_mut();
+        let mut src_bmp: Hbitmap = core::ptr::null_mut();
+        let mut src_w = 0i32;
+        let mut src_h = 0i32;
+
+        let mut staging: Vec<u8> = Vec::new();
+        let mut seq = 0u64;
+
+        while !s.stop.load(Ordering::Acquire) {
+            let hwnd = s.target_hwnd.load(Ordering::Acquire) as Hwnd;
+            let fps = s.target_fps.load(Ordering::Acquire).clamp(5, 60);
+            let frame_ms = (1000 / fps).max(12);
+            let t0 = sys::now_ms();
+
+            if hwnd.is_null() || (apis.is_window)(hwnd) == 0 {
+                s.target_alive.store(false, Ordering::Release);
+                (apis.sleep)(120);
+                continue;
+            }
+            if (apis.is_iconic)(hwnd) != 0 {
+                s.target_alive.store(true, Ordering::Release);
+                (apis.sleep)(100);
+                continue;
+            }
+
+            let mut rect = Rect::default();
+            if (apis.get_client_rect)(hwnd, &mut rect) == 0 {
+                s.target_alive.store(false, Ordering::Release);
+                (apis.sleep)(100);
+                continue;
+            }
+            let cw = (rect.right - rect.left).clamp(0, 4096);
+            let ch = (rect.bottom - rect.top).clamp(0, 2160);
+            if cw < 32 || ch < 32 {
+                (apis.sleep)(80);
+                continue;
+            }
+            s.target_alive.store(true, Ordering::Release);
+
+            // Preserve source aspect ratio while bounding to the configured texture resolution.
+            let max_w = s.target_w.load(Ordering::Acquire).clamp(160, 1280);
+            let max_h = s.target_h.load(Ordering::Acquire).clamp(90, 720);
+            let (cap_w, cap_h) = fit_capture_dims(cw as u32, ch as u32, max_w, max_h);
+
+            // Lazily create/recreate GDI destination DIB section.
+            if dst_dc.is_null() || dst_w != cap_w || dst_h != cap_h {
+                if !dst_bmp.is_null() {
+                    (apis.delete_object)(dst_bmp);
+                    dst_bmp = core::ptr::null_mut();
+                }
+                if !dst_dc.is_null() {
+                    (apis.delete_dc)(dst_dc);
+                }
+                let screen_dc = (apis.get_dc)(core::ptr::null_mut());
+                dst_dc = (apis.create_compatible_dc)(screen_dc);
+                if !screen_dc.is_null() {
+                    (apis.release_dc)(core::ptr::null_mut(), screen_dc);
+                }
+                if !dst_dc.is_null() {
+                    let mut bmi = BitmapInfo::default();
+                    bmi.bmi_header.bi_size = core::mem::size_of::<BitmapInfoHeader>() as u32;
+                    bmi.bmi_header.bi_width = cap_w as i32;
+                    bmi.bmi_header.bi_height = -(cap_h as i32); // top-down BGRA32
+                    bmi.bmi_header.bi_planes = 1;
+                    bmi.bmi_header.bi_bit_count = 32;
+                    bmi.bmi_header.bi_compression = BI_RGB;
+                    let mut raw_bits: *mut c_void = core::ptr::null_mut();
+                    dst_bmp = (apis.create_dib_section)(
+                        dst_dc,
+                        &bmi,
+                        DIB_RGB_COLORS,
+                        &mut raw_bits,
+                        core::ptr::null_mut(),
+                        0,
+                    );
+                    if !dst_bmp.is_null() && !raw_bits.is_null() {
+                        (apis.select_object)(dst_dc, dst_bmp);
+                        (apis.set_stretch_blt_mode)(dst_dc, HALFTONE);
+                        dst_bits = raw_bits as *mut u8;
+                        dst_w = cap_w;
+                        dst_h = cap_h;
+                    }
+                }
+            }
+
+            if dst_dc.is_null() || dst_bits.is_null() {
+                (apis.sleep)(100);
+                continue;
+            }
+
+            // Lazily create/recreate source capture surface matching the window client rect.
+            if src_dc.is_null() || src_w != cw || src_h != ch {
+                if !src_bmp.is_null() {
+                    (apis.delete_object)(src_bmp);
+                    src_bmp = core::ptr::null_mut();
+                }
+                if !src_dc.is_null() {
+                    (apis.delete_dc)(src_dc);
+                    src_dc = core::ptr::null_mut();
+                }
+                let wnd_dc = (apis.get_dc)(hwnd);
+                if !wnd_dc.is_null() {
+                    src_dc = (apis.create_compatible_dc)(wnd_dc);
+                    if !src_dc.is_null() {
+                        src_bmp = (apis.create_compatible_bitmap)(wnd_dc, cw, ch);
+                        if !src_bmp.is_null() {
+                            (apis.select_object)(src_dc, src_bmp);
+                            src_w = cw;
+                            src_h = ch;
+                        }
+                    }
+                    (apis.release_dc)(hwnd, wnd_dc);
+                }
+            }
+
+            let mut captured = false;
+            if !src_dc.is_null() && !src_bmp.is_null() {
+                // PW_RENDERFULLCONTENT (2) captures Direct3D/Vulkan/OpenGL/Chromium/PCSX2 surfaces.
+                if (apis.print_window)(hwnd, src_dc, PW_RENDERFULLCONTENT) != 0 {
+                    captured = true;
+                } else if (apis.print_window)(hwnd, src_dc, 0) != 0 {
+                    captured = true;
+                } else {
+                    let wnd_dc = (apis.get_dc)(hwnd);
+                    if !wnd_dc.is_null() {
+                        captured = (apis.bit_blt)(src_dc, 0, 0, cw, ch, wnd_dc, 0, 0, SRCCOPY) != 0;
+                        (apis.release_dc)(hwnd, wnd_dc);
+                    }
+                }
+
+                if captured {
+                    if cw as u32 == dst_w && ch as u32 == dst_h {
+                        (apis.bit_blt)(dst_dc, 0, 0, dst_w as i32, dst_h as i32, src_dc, 0, 0, SRCCOPY);
+                    } else {
+                        (apis.stretch_blt)(
+                            dst_dc,
+                            0,
+                            0,
+                            dst_w as i32,
+                            dst_h as i32,
+                            src_dc,
+                            0,
+                            0,
+                            cw,
+                            ch,
+                            SRCCOPY,
+                        );
+                    }
+                    let byte_len = (dst_w as usize) * (dst_h as usize) * 4;
+                    if staging.len() != byte_len {
+                        staging = vec![0u8; byte_len];
+                    }
+                    core::ptr::copy_nonoverlapping(dst_bits, staging.as_mut_ptr(), byte_len);
+
+                    seq = seq.wrapping_add(1).max(1);
+                    {
+                        let mut guard = s.latest.lock();
+                        guard.width = dst_w;
+                        guard.height = dst_h;
+                        guard.seq = seq;
+                        core::mem::swap(&mut guard.bgra, &mut staging);
+                    }
+                    s.seq.store(seq, Ordering::Release);
+                }
+            }
+
+            let elapsed = sys::now_ms().saturating_sub(t0) as u32;
+            let sleep_ms = frame_ms.saturating_sub(elapsed).max(4);
+            (apis.sleep)(sleep_ms);
+        }
+
+        if !src_bmp.is_null() {
+            (apis.delete_object)(src_bmp);
+        }
+        if !src_dc.is_null() {
+            (apis.delete_dc)(src_dc);
+        }
+        if !dst_bmp.is_null() {
+            (apis.delete_object)(dst_bmp);
+        }
+        if !dst_dc.is_null() {
+            (apis.delete_dc)(dst_dc);
+        }
+        0
+    }
+}
+
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+mod win_impl {
+    use super::*;
+    use alloc::string::ToString;
+
+    pub fn list_windows(_filter: &str) -> Vec<WindowEntry> {
+        Vec::new()
+    }
+
+    pub struct WindowCapturer {
+        active_title: String,
+    }
+
+    impl WindowCapturer {
+        pub fn new() -> Self {
+            Self {
+                active_title: String::new(),
+            }
+        }
+
+        pub fn start(&mut self, _hwnd: usize, title: &str, _w: u32, _h: u32, _fps: u32) -> bool {
+            self.active_title = title.to_string();
+            false
+        }
+
+        pub fn update_params(&mut self, _w: u32, _h: u32, _fps: u32) {}
+        pub fn stop(&mut self) {}
+        pub fn is_running(&self) -> bool {
+            false
+        }
+        pub fn target_hwnd(&self) -> usize {
+            0
+        }
+        pub fn target_title(&self) -> &str {
+            &self.active_title
+        }
+        pub fn target_alive(&self) -> bool {
+            false
+        }
+        pub fn poll_frame(&mut self, _last_seq: u64, _out: &mut CapturedFrame) -> bool {
+            false
+        }
+    }
+}
+
+pub use win_impl::{list_windows, WindowCapturer};
+
+/// Computes scaled capture dimensions preserving aspect ratio within `(max_w, max_h)`.
+pub fn fit_capture_dims(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 || max_w == 0 || max_h == 0 {
+        return (max_w.max(2), max_h.max(2));
+    }
+    if src_w <= max_w && src_h <= max_h {
+        return (src_w.max(2), src_h.max(2));
+    }
+    let scale_w = max_w as f32 / src_w as f32;
+    let scale_h = max_h as f32 / src_h as f32;
+    let scale = if scale_w < scale_h { scale_w } else { scale_h };
+    let w = ((src_w as f32 * scale) as u32).clamp(2, max_w);
+    let h = ((src_h as f32 * scale) as u32).clamp(2, max_h);
+    (w, h)
+}
