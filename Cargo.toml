@@ -1,7 +1,7 @@
 [package]
 name = "viper-in-game-tv"
 description = "Stream emulators (PCSX2, RetroArch, PPSSPP, Dolphin, RPCS3), desktop windows, local media slideshows, VSRF shared-memory video streams, and live broadcast channels onto Jason's TV and in-world TVs across Leonida."
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false

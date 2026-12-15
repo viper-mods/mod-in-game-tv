@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.1.1
+
+- **Fixed Real In-World TV Display (Jason's Living Room TV & Leonida TVs)**:
+  - Fixed a bug in `v0.1.0` where prop bounds were read from the wrong offset and sorted without preserving vertical height or floor elevation — causing `Auto-Lock` to grab an under-floor prop (`z = 4.53m`) instead of Jason's actual 55" living-room TV (`model=0x5e8929157760868e` at `z = 6.62m`).
+  - Now reads true `rmcDrawable` 3D bounding boxes (`+0x30/+0x40`), preserves vertical Z height (rejecting flat rugs/tables and strongly penalizing props on other floors), scans `T4` objects + `T12` static interior props + `T10` emissive screen overlays, and automatically pairs and binds co-located **`T10` emissive TV screen companions** (`DiffuseTex`, `EmissiveTexture`, `0xe5b043d3`) alongside the main TV screen glass so video displays brightly right on the real in-world TV.
+  - Updated **Go to: Jason's Living Room TV** teleport to drop you directly in front of Jason's 55" living-room TV.
+- **Fixed Focus Camera Framing**:
+  - Focus / Emulator Pass-Through Mode now positions the camera strictly level at `screen_center.z` along the TV's screen normal on the viewer's side, looking dead-center at the TV's true 3D `rmcDrawable` bounding-box center (no longer pointing at the floor!).
+- **Fixed Teleport / Stream-Out Crash on Bound TVs**:
+  - Properly retains and releases RAGE9 streaming texture references (bit 63 on shader texture slots) via `streaming_tex_ref_addref` / `streaming_tex_ref_release` and performs O(1) entity pool + drawable + shader-group liveness checks before every frame update and restore, eliminating crashes when teleporting away from a bound TV.
+
 ## v0.1.0
 
 - **Initial release of In-Game TV for GTA VI.**

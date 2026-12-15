@@ -1,5 +1,7 @@
-//! In-world TV prop discovery, aim-aligned & geometric scoring, selective per-shader binding,
-//! safehouse TV teleports, and clean vanilla restoration.
+//! In-world TV prop discovery across RAGE9 entity pools (`T4` dynamic objects, `T12` static
+//! interior props, `T10` emissive screen companions, and optional `T1` buildings), true 3D
+//! `rmcDrawable` AABB & screen-normal calculation, crash-proof streaming-ref texture binding,
+//! Focus Camera framing, and clean vanilla restoration.
 
 use alloc::format;
 use alloc::string::String;
@@ -7,21 +9,40 @@ use alloc::vec::Vec;
 
 use viper::native_mesh::{
     instance_get_texture_view, plausible, shader_set_texture_by_slot, shader_var_slot,
+    streaming_tex_ref_addref, streaming_tex_ref_release,
 };
-use viper::native_vehicle::{is_readable, looks_like_drawable, read_geom, shader_group_shaders};
+use viper::native_vehicle::{is_readable, looks_like_drawable, shader_group_shaders};
 use viper::Vec3;
-use viper_rt::engine::{self, Pool};
-use viper_rt::layout::game::{self as g, native_mesh as nm};
+use viper_rt::engine;
+use viper_rt::layout::game::{self as g, native_mesh as nm, pool as po};
 
-/// Sampler hashes commonly used by RAGE9 prop & screen shaders.
+/// RAGE9 entity type pools scanned for TV props & emissive screen overlays.
+pub const POOL_BUILDING: u8 = g::entity_type::BUILDING; // 1
+pub const POOL_OBJECT: u8 = g::entity_type::OBJECT; // 4
+pub const POOL_EMISSIVE: u8 = 10; // Emissive / light / TV-glow companion entities
+pub const POOL_STATIC_PROP: u8 = 12; // Static interior props (CDummyObject)
+
+/// Verified 64-bit model hash of Jason's 55-inch living-room flatscreen TV (`1.25x0.77x0.19m`).
+pub const MODEL_JASON_LIVING_ROOM_TV: u64 = 0x5E89_2915_7760_868E;
+
+/// Known RAGE9 emissive / screen / RT texture variable hashes.
+pub const HASH_EMISSIVE_TEXTURE: u32 = 0xAD65_ABA5; // joaat("EmissiveTexture")
+pub const HASH_EMISSIVE_SCREEN_ALT: u32 = 0xE5B0_43D3; // Found on Jason's TV T10 emissive screen
+pub const HASH_DYNAMIC_RT_TEX: u32 = 0x8872_DFD6; // Dynamic render-target shader variable
+pub const HASH_GLASS_SCREEN_A: u32 = 0x2F46_46CF; // Glossy screen-glass shader signature
+pub const HASH_GLASS_SCREEN_B: u32 = 0x150E_E289; // Glossy screen-glass shader signature
+
+/// Sampler hashes bound on TV & emissive screen shaders (skipping normal/bump/ORM maps).
 const TV_SAMPLER_HASHES: &[u32] = &[
-    nm::HASH_DIFFUSE_TEX, // DiffuseTex (0xC8E8C282)
-    0x0DF4_7048,          // DiffuseTex2
-    0x0149_D3C3,          // Alternate diffuse sampler
-    0x8E0D_63EE,          // EmissiveTex
-    0x7ED3_18C5,          // ScreenTex
-    0xB672_60E6,          // VideoTex
-    0x4546_57CF,          // TvTex
+    nm::HASH_DIFFUSE_TEX,    // DiffuseTex (0xC8E8C282)
+    0x0DF4_7048,             // DiffuseTex2
+    HASH_EMISSIVE_TEXTURE,   // EmissiveTexture (0xAD65ABA5)
+    HASH_EMISSIVE_SCREEN_ALT,// TV emissive screen sampler (0xE5B043D3)
+    HASH_DYNAMIC_RT_TEX,     // Dynamic render target (0x8872DFD6)
+    0x8E0D_63EE,             // EmissiveTex
+    0x7ED3_18C5,             // ScreenTex
+    0xB672_60E6,             // VideoTex
+    0x4546_57CF,             // TvTex
 ];
 
 /// Verified Leonida safehouse / motel interiors with TVs.
@@ -33,9 +54,14 @@ pub struct SafehouseSpot {
 
 pub const SAFEHOUSE_SPOTS: &[SafehouseSpot] = &[
     SafehouseSpot {
-        id: "jason_house",
-        name: "Jason's House TV",
-        pos: Vec3::new(-2351.63, -5522.83, 8.42),
+        id: "jason_house_tv",
+        name: "Jason's Living Room TV",
+        pos: Vec3::new(-2353.30, -5527.26, 7.02),
+    },
+    SafehouseSpot {
+        id: "jason_house_bedroom",
+        name: "Jason's House (Bedroom)",
+        pos: Vec3::new(-2352.71, -5522.37, 7.02),
     },
     SafehouseSpot {
         id: "ch4_hotel_suite_701",
@@ -64,31 +90,82 @@ pub const SAFEHOUSE_SPOTS: &[SafehouseSpot] = &[
     },
 ];
 
+/// Co-located emissive screen companion entity (e.g. `T10` glow/screen overlay paired with a `T4` TV).
+#[derive(Clone, Debug)]
+pub struct EmissiveCompanion {
+    pub entity_ptr: usize,
+    pub pool_type: u8,
+    pub model_hash: u64,
+    pub drawable: usize,
+    pub shader_group: usize,
+    pub world_center: Vec3,
+}
+
 /// Discovered candidate in-world TV / monitor / screen prop.
 #[derive(Clone, Debug)]
 pub struct TvCandidate {
     pub entity_ptr: usize,
-    pub is_building: bool,
+    pub pool_type: u8,
     pub model_hash: u64,
     pub pos: Vec3,
+    /// Exact 3D world-space center of the prop's `rmcDrawable` bounding box.
+    pub world_center: Vec3,
+    /// World-space AABB dimensions `(size_x, size_y, size_z)` preserving Z as vertical height.
+    pub world_extents: [f32; 3],
+    /// Unit horizontal normal perpendicular to the TV's thin screen face (sign resolved toward viewer).
+    pub screen_normal: Vec3,
     pub distance: f32,
     pub drawable: usize,
     pub shader_group: usize,
     pub shader_count: usize,
-    /// Sorted bounding extents `(thin, height, width)` in metres.
-    pub extents: [f32; 3],
+    pub has_emissive_companion: bool,
+    pub has_screen_glass_shader: bool,
+    pub companion: Option<EmissiveCompanion>,
     pub score: f32,
 }
 
 impl TvCandidate {
+    pub fn width_m(&self) -> f32 {
+        self.world_extents[0].max(self.world_extents[1])
+    }
+
+    pub fn depth_m(&self) -> f32 {
+        self.world_extents[0].min(self.world_extents[1])
+    }
+
+    pub fn height_m(&self) -> f32 {
+        self.world_extents[2]
+    }
+
+    /// True when this prop carries strong TV signatures (known TV hash or a landscape flat panel
+    /// paired with a real TV emissive screen companion).
+    pub fn is_confirmed_tv(&self) -> bool {
+        let w = self.width_m();
+        let h = self.height_m();
+        let d = self.depth_m();
+        self.model_hash == MODEL_JASON_LIVING_ROOM_TV
+            || (self.has_emissive_companion && w >= h * 1.05 && d <= 0.45)
+    }
+
     pub fn short_label(&self) -> String {
-        let kind = if self.is_building { "Wall" } else { "Prop" };
+        let kind = if self.model_hash == MODEL_JASON_LIVING_ROOM_TV {
+            "Jason TV"
+        } else if self.has_emissive_companion {
+            "TV"
+        } else {
+            match self.pool_type {
+                POOL_BUILDING => "Wall",
+                POOL_STATIC_PROP => "Static",
+                POOL_EMISSIVE => "Screen",
+                _ => "Prop",
+            }
+        };
         format!(
             "{kind} #{:04x} ({:.1}m, {:.2}x{:.2}m, {} sh)",
             self.model_hash & 0xFFFF,
             self.distance,
-            self.extents[2],
-            self.extents[1],
+            self.width_m(),
+            self.height_m(),
             self.shader_count
         )
     }
@@ -136,62 +213,78 @@ impl ShaderTarget {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+/// Saved original shader sampler slot with streaming-ref preservation for crash-free updates/restore.
+#[derive(Clone, Debug)]
 struct SavedSlot {
+    entity_ptr: usize,
+    pool_type: u8,
+    model_hash: u64,
+    drawable: usize,
+    shader_group: usize,
     shader: usize,
     slot: u16,
+    var_hash: u32,
     prev_view: usize,
+    /// Non-zero when the original slot held a streamed texture (bit 63 set on `data[slot]`).
+    /// We call `streaming_tex_ref_addref` on bind so the game never frees it underneath us, and
+    /// pass it back + `streaming_tex_ref_release` on restore.
+    streaming_ref: usize,
     bound_view: usize,
 }
 
-/// Active shader texture binding on one in-world TV prop, with full clean restoration.
+/// Active shader texture binding on one in-world TV prop (+ optional co-located `T10` emissive
+/// screen companion), with strict per-frame liveness validation and full vanilla restoration.
 pub struct ActiveTvBinding {
     pub candidate: TvCandidate,
     pub target: ShaderTarget,
     saved: Vec<SavedSlot>,
     last_view: usize,
+    companion_slots: usize,
 }
 
 impl ActiveTvBinding {
-    /// Binds `sga_image` (using its `SgaTextureView*` at `+0x28`) onto the target TV's shader(s),
-    /// recording original views so [`restore`](Self::restore) always returns the vanilla TV.
+    /// Binds `sga_image` (using its `SgaTextureView*` at `+0x28`) onto the target TV's shader(s)
+    /// and any co-located `T10` emissive screen companion, safely retaining original streaming refs.
     pub fn bind(cand: TvCandidate, target: ShaderTarget, sga_image: usize) -> Option<Self> {
         let view = image_view(sga_image)?;
-        let shaders = shader_group_shaders(cand.shader_group);
-        if shaders.is_empty() {
-            return None;
-        }
         let mut saved = Vec::new();
-        for (si, &sh) in shaders.iter().enumerate() {
-            if let ShaderTarget::Single(want) = target {
-                if si != want {
-                    continue;
-                }
-            }
-            if !plausible(sh) || !is_readable(sh, 0x40) {
-                continue;
-            }
-            let data = unsafe { rd::<usize>(sh + nm::SHADER_DATA) }.unwrap_or(0);
-            if !plausible(data) || !is_readable(data, 0x20) {
-                continue;
-            }
-            for &vh in TV_SAMPLER_HASHES {
-                let Some(slot) = shader_var_slot(sh, vh, 0) else {
-                    continue;
-                };
-                if saved.iter().any(|s: &SavedSlot| s.shader == sh && s.slot == slot) {
-                    continue;
-                }
-                let prev_view = instance_get_texture_view(data, slot);
-                shader_set_texture_by_slot(sh, slot, 0, view, 0);
-                saved.push(SavedSlot {
-                    shader: sh,
-                    slot,
-                    prev_view,
-                    bound_view: view,
-                });
+
+        // 1. Bind the main TV prop's shaders (all or chosen screen shader).
+        bind_entity_shaders(
+            cand.entity_ptr,
+            cand.pool_type,
+            cand.model_hash,
+            cand.drawable,
+            cand.shader_group,
+            target,
+            view,
+            &mut saved,
+        );
+
+        // 2. Bind any co-located T10 emissive screen companion (e.g., Jason's TV glow/video screen).
+        let before_comp = saved.len();
+        if let Some(comp) = cand.companion.as_ref() {
+            if entity_still_matches(
+                comp.entity_ptr,
+                comp.pool_type,
+                comp.model_hash,
+                comp.drawable,
+                comp.shader_group,
+            ) {
+                bind_entity_shaders(
+                    comp.entity_ptr,
+                    comp.pool_type,
+                    comp.model_hash,
+                    comp.drawable,
+                    comp.shader_group,
+                    ShaderTarget::All,
+                    view,
+                    &mut saved,
+                );
             }
         }
+        let companion_slots = saved.len().saturating_sub(before_comp);
+
         if saved.is_empty() {
             return None;
         }
@@ -200,6 +293,7 @@ impl ActiveTvBinding {
             target,
             saved,
             last_view: view,
+            companion_slots,
         })
     }
 
@@ -207,21 +301,28 @@ impl ActiveTvBinding {
         self.saved.len()
     }
 
+    pub fn companion_slot_count(&self) -> usize {
+        self.companion_slots
+    }
+
     /// Updates all bound slots to point at the newly flipped front `sga_image`'s view.
-    /// Returns `false` if the prop streamed out or is no longer alive.
+    /// Strictly validates every entity/drawable/shader before touching memory.
+    /// Returns `false` if the main TV prop streamed out or is no longer alive.
     pub fn update_image(&mut self, sga_image: usize) -> bool {
         let Some(view) = image_view(sga_image) else {
             return false;
         };
-        if view == self.last_view {
-            return self.still_alive();
-        }
         if !self.still_alive() {
+            // Main prop streamed out — drop our held streaming refs without touching freed shaders.
+            self.release_held_refs_only();
             return false;
         }
+        if view == self.last_view {
+            return true;
+        }
         for s in &mut self.saved {
-            if !plausible(s.shader) || !is_readable(s.shader, 0x40) {
-                return false;
+            if !slot_still_valid(s) {
+                continue;
             }
             shader_set_texture_by_slot(s.shader, s.slot, 0, view, 0);
             s.bound_view = view;
@@ -230,37 +331,47 @@ impl ActiveTvBinding {
         true
     }
 
+    /// Returns whether the locked TV entity, drawable, and shader group are still live and unchanged.
     pub fn still_alive(&self) -> bool {
-        let sg = self.candidate.shader_group;
-        if !plausible(sg) || !is_readable(sg, 0x20) {
-            return false;
-        }
-        self.saved.iter().all(|s| {
-            plausible(s.shader)
-                && is_readable(s.shader, 0x40)
-                && unsafe { rd::<usize>(s.shader + nm::SHADER_DATA) }
-                    .is_some_and(|d| plausible(d) && is_readable(d, 0x20))
-        })
+        entity_still_matches(
+            self.candidate.entity_ptr,
+            self.candidate.pool_type,
+            self.candidate.model_hash,
+            self.candidate.drawable,
+            self.candidate.shader_group,
+        )
     }
 
-    /// Restores every patched shader slot back to its original vanilla `SgaTextureView*`.
+    /// Restores every bound sampler slot back to its original game texture view & streaming ref.
     pub fn restore(&mut self) {
-        for s in self.saved.drain(..) {
-            if !plausible(s.shader) || !is_readable(s.shader, 0x40) {
-                continue;
+        let slots = core::mem::take(&mut self.saved);
+        for s in slots {
+            if slot_still_valid(&s) {
+                if let Some(data) = unsafe { rd::<usize>(s.shader + nm::SHADER_DATA) } {
+                    let cur = instance_get_texture_view(data, s.slot);
+                    if cur == s.bound_view {
+                        shader_set_texture_by_slot(s.shader, s.slot, 0, s.prev_view, s.streaming_ref);
+                    }
+                }
             }
-            let Some(data) = (unsafe { rd::<usize>(s.shader + nm::SHADER_DATA) }) else {
-                continue;
-            };
-            if !plausible(data) || !is_readable(data, 0x20) {
-                continue;
-            }
-            let cur = instance_get_texture_view(data, s.slot);
-            if cur == s.bound_view {
-                shader_set_texture_by_slot(s.shader, s.slot, 0, s.prev_view, 0);
+            if s.streaming_ref != 0 {
+                streaming_tex_ref_release(s.streaming_ref);
             }
         }
         self.last_view = 0;
+        self.companion_slots = 0;
+    }
+
+    /// Releases only our retained streaming refs when the owning entity already streamed out.
+    fn release_held_refs_only(&mut self) {
+        let slots = core::mem::take(&mut self.saved);
+        for s in slots {
+            if s.streaming_ref != 0 {
+                streaming_tex_ref_release(s.streaming_ref);
+            }
+        }
+        self.last_view = 0;
+        self.companion_slots = 0;
     }
 }
 
@@ -270,9 +381,198 @@ impl Drop for ActiveTvBinding {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn bind_entity_shaders(
+    entity_ptr: usize,
+    pool_type: u8,
+    model_hash: u64,
+    drawable: usize,
+    shader_group: usize,
+    target: ShaderTarget,
+    view: usize,
+    saved: &mut Vec<SavedSlot>,
+) {
+    let shaders = shader_group_shaders(shader_group);
+    if shaders.is_empty() {
+        return;
+    }
+    for (si, &sh) in shaders.iter().enumerate() {
+        if let ShaderTarget::Single(want) = target {
+            if si != want {
+                continue;
+            }
+        }
+        if !plausible(sh) || !is_readable(sh, 0x40) {
+            continue;
+        }
+        let Some(data) = (unsafe { rd::<usize>(sh + nm::SHADER_DATA) }) else {
+            continue;
+        };
+        if !plausible(data) || !is_readable(data, 0x20) {
+            continue;
+        }
+        for &vh in TV_SAMPLER_HASHES {
+            let Some(slot) = shader_var_slot(sh, vh, 0) else {
+                continue;
+            };
+            if saved.iter().any(|x| x.shader == sh && x.slot == slot) {
+                continue;
+            }
+            let slot_addr = data + (slot as usize) * 8;
+            if !is_readable(slot_addr, 8) {
+                continue;
+            }
+            let raw_entry = unsafe { rd::<u64>(slot_addr) }.unwrap_or(0);
+            let streaming_ref = if (raw_entry as i64) < 0 {
+                let r = (raw_entry & 0x7FFF_FFFF_FFFF_FFFF) as usize;
+                if plausible(r) {
+                    streaming_tex_ref_addref(r);
+                    r
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            let prev_view = instance_get_texture_view(data, slot);
+            shader_set_texture_by_slot(sh, slot, 0, view, 0);
+            saved.push(SavedSlot {
+                entity_ptr,
+                pool_type,
+                model_hash,
+                drawable,
+                shader_group,
+                shader: sh,
+                slot,
+                var_hash: vh,
+                prev_view,
+                streaming_ref,
+                bound_view: view,
+            });
+        }
+    }
+}
+
+fn slot_still_valid(s: &SavedSlot) -> bool {
+    if !entity_still_matches(
+        s.entity_ptr,
+        s.pool_type,
+        s.model_hash,
+        s.drawable,
+        s.shader_group,
+    ) {
+        return false;
+    }
+    if !plausible(s.shader) || !is_readable(s.shader, 0x40) {
+        return false;
+    }
+    let shaders = shader_group_shaders(s.shader_group);
+    if !shaders.contains(&s.shader) {
+        return false;
+    }
+    let Some(data) = (unsafe { rd::<usize>(s.shader + nm::SHADER_DATA) }) else {
+        return false;
+    };
+    if !plausible(data) || !is_readable(data + (s.slot as usize) * 8, 8) {
+        return false;
+    }
+    shader_var_slot(s.shader, s.var_hash, 0) == Some(s.slot)
+}
+
+fn entity_still_matches(
+    ent_ptr: usize,
+    pool_type: u8,
+    model_hash: u64,
+    drawable: usize,
+    shader_group: usize,
+) -> bool {
+    if !type_pool_contains_live(pool_type, ent_ptr) {
+        return false;
+    }
+    if !plausible(ent_ptr) || !is_readable(ent_ptr, 0xB0) {
+        return false;
+    }
+    let mh = unsafe {
+        rd::<usize>(ent_ptr + g::entity::ARCHETYPE)
+            .and_then(|a| rd::<u64>(a + g::archetype::MODEL_HASH))
+            .unwrap_or(0)
+    };
+    if mh != model_hash {
+        return false;
+    }
+    let Some(drw) = entity_drawable(ent_ptr) else {
+        return false;
+    };
+    if drw != drawable {
+        return false;
+    }
+    let sg = unsafe { rd::<usize>(drw + nm::DRAWABLE_SHADER_GROUP) }.unwrap_or(0);
+    sg == shader_group && plausible(sg) && is_readable(sg, 0x20)
+}
+
+/// Checks in O(1) whether `ent_ptr` is currently a live slot in `ENTITY_TYPE_POOLS[t]`.
+fn type_pool_contains_live(t: u8, ent_ptr: usize) -> bool {
+    let p = engine::type_pool(t);
+    if !plausible(p) {
+        return false;
+    }
+    let Some(storage) = (unsafe { rd::<usize>(p + po::STORAGE) }) else {
+        return false;
+    };
+    let stride = unsafe { rd::<u32>(p + po::STRIDE) }.unwrap_or(0) as usize;
+    let cap = (unsafe { rd::<u32>(p + po::CAPACITY) }.unwrap_or(0) as usize).min(1 << 17);
+    let Some(flags) = (unsafe { rd::<usize>(p + po::FLAGS) }) else {
+        return false;
+    };
+    if !plausible(storage) || stride < 0x80 || cap == 0 || !plausible(flags) {
+        return false;
+    }
+    if ent_ptr < storage || !(ent_ptr - storage).is_multiple_of(stride) {
+        return false;
+    }
+    let idx = (ent_ptr - storage) / stride;
+    if idx >= cap {
+        return false;
+    }
+    let Some(f) = (unsafe { rd::<u32>(flags + 4 * idx) }) else {
+        return false;
+    };
+    let mask = unsafe { rd::<u32>(p + po::LIVE_MASK) }.unwrap_or(0);
+    (mask & !f) == 0
+}
+
+fn walk_type_pool(t: u8) -> Vec<usize> {
+    let p = engine::type_pool(t);
+    if !plausible(p) {
+        return Vec::new();
+    }
+    let Some(storage) = (unsafe { rd::<usize>(p + po::STORAGE) }) else {
+        return Vec::new();
+    };
+    let stride = unsafe { rd::<u32>(p + po::STRIDE) }.unwrap_or(0) as usize;
+    let cap = (unsafe { rd::<u32>(p + po::CAPACITY) }.unwrap_or(0) as usize).min(1 << 17);
+    let Some(flags) = (unsafe { rd::<usize>(p + po::FLAGS) }) else {
+        return Vec::new();
+    };
+    let mask = unsafe { rd::<u32>(p + po::LIVE_MASK) }.unwrap_or(0);
+    if !plausible(storage) || stride < 0x80 || cap == 0 || !plausible(flags) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for i in 0..cap {
+        let Some(f) = (unsafe { rd::<u32>(flags + 4 * i) }) else {
+            break;
+        };
+        if (mask & !f) == 0 {
+            out.push(storage + stride * i);
+        }
+    }
+    out
+}
+
 #[inline]
 unsafe fn rd<T: Copy>(a: usize) -> Option<T> {
-    if is_readable(a, core::mem::size_of::<T>()) {
+    if plausible(a) && is_readable(a, core::mem::size_of::<T>()) {
         Some(core::ptr::read_unaligned(a as *const T))
     } else {
         None
@@ -320,125 +620,328 @@ fn entity_drawable(ent_ptr: usize) -> Option<usize> {
     None
 }
 
-fn drawable_extents(drw: usize) -> [f32; 3] {
-    let lod0 = unsafe { rd::<usize>(drw + nm::DRAWABLE_LODS) }.unwrap_or(0);
-    let mcnt = if plausible(lod0) {
-        unsafe { rd::<u16>(lod0 + nm::LOD_COUNT) }.unwrap_or(0)
-    } else {
-        0
+/// Reads the exact local bounding box `(bb_min, bb_max)` stored in `rmcDrawable` (`+0x30/+0x40`),
+/// falling back to `CBaseModelInfo` (`archetype + 0x30/+0x40`).
+fn read_local_aabb(ent_ptr: usize, drw: usize) -> Option<([f32; 3], [f32; 3])> {
+    let valid = |mn: [f32; 3], mx: [f32; 3]| -> bool {
+        (0..3).all(|i| {
+            mn[i].is_finite()
+                && mx[i].is_finite()
+                && mx[i] >= mn[i]
+                && (mx[i] - mn[i]) <= 200.0
+        }) && ((mx[0] - mn[0]) + (mx[1] - mn[1]) + (mx[2] - mn[2])) > 0.01
     };
-    let marr = if plausible(lod0) {
-        unsafe { rd::<usize>(lod0 + nm::LOD_MODELS) }.unwrap_or(0)
-    } else {
-        0
-    };
-    let mut bmin = [f32::MAX; 3];
-    let mut bmax = [f32::MIN; 3];
-    for mi in 0..(mcnt as usize).min(6) {
-        let m = unsafe { rd::<usize>(marr + mi * 8) }.unwrap_or(0);
-        if !plausible(m) {
-            continue;
+    if let (Some(mn), Some(mx)) = (
+        unsafe { rd::<[f32; 3]>(drw + 0x30) },
+        unsafe { rd::<[f32; 3]>(drw + 0x40) },
+    ) {
+        if valid(mn, mx) {
+            return Some((mn, mx));
         }
-        let gc = unsafe { rd::<u16>(m + nm::MODEL_GEOM_COUNT) }.unwrap_or(0) as usize;
-        let garr = unsafe { rd::<usize>(m + nm::MODEL_GEOMS) }.unwrap_or(0);
-        for gi in 0..gc.min(12) {
-            let gp = unsafe { rd::<usize>(garr + gi * 8) }.unwrap_or(0);
-            if let Some(gd) = read_geom(gp) {
-                if gd.attr_mask & 1 != 0
-                    && gd.strides[0] == 8
-                    && gd.verts > 0
-                    && is_readable(gd.vb_cpu, 128)
-                {
-                    let f = |w: usize| f32::from_bits(gd.header[w]);
-                    let off = [f(24), f(25), f(26)];
-                    let scv = [f(28), f(29), f(30)];
-                    let ext = [
-                        scv[0] * 16_777_215.0,
-                        scv[1] * 16_777_215.0,
-                        scv[2] * 65_535.0,
-                    ];
-                    for a in 0..3 {
-                        if off[a].is_finite() && ext[a].is_finite() {
-                            bmin[a] = bmin[a].min(off[a]);
-                            bmax[a] = bmax[a].max(off[a] + ext[a]);
-                        }
-                    }
-                }
+    }
+    if let Some(arch) = unsafe { rd::<usize>(ent_ptr + g::entity::ARCHETYPE) } {
+        if let (Some(mn), Some(mx)) = (
+            unsafe { rd::<[f32; 3]>(arch + 0x30) },
+            unsafe { rd::<[f32; 3]>(arch + 0x40) },
+        ) {
+            if valid(mn, mx) {
+                return Some((mn, mx));
             }
         }
     }
-    let mut ext = if bmin[0] < bmax[0] {
-        [bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]]
-    } else {
-        [0.0; 3]
-    };
-    ext.sort_by(|a, b| a.total_cmp(b));
-    ext
+    None
 }
 
-/// Pure geometric + aim + shader score for ranking TV/monitor props (higher = better TV match).
-pub fn score_tv_candidate(
-    extents: [f32; 3],
-    shader_count: usize,
-    distance: f32,
-    aim_dot: Option<f32>,
-    is_building: bool,
-) -> f32 {
-    let (thin, mid, wide) = (extents[0], extents[1], extents[2]);
-    let mut score = 0.0f32;
+fn entity_basis(ptr: usize) -> [Vec3; 3] {
+    let r = unsafe { rd::<[f32; 3]>(ptr + g::entity::RIGHT) }.unwrap_or([1.0, 0.0, 0.0]);
+    let f = unsafe { rd::<[f32; 3]>(ptr + g::entity::FORWARD) }.unwrap_or([0.0, 1.0, 0.0]);
+    let u = unsafe { rd::<[f32; 3]>(ptr + g::entity::UP) }.unwrap_or([0.0, 0.0, 1.0]);
+    [
+        Vec3::new(r[0], r[1], r[2]),
+        Vec3::new(f[0], f[1], f[2]),
+        Vec3::new(u[0], u[1], u[2]),
+    ]
+}
 
-    // Flat rectangular screen panel bonus (typical TV/monitor: 0.45..2.6m wide, 0.28..1.6m tall, <= 0.45m deep).
-    let flat_panel = thin > 0.005
-        && thin <= 0.48
-        && mid >= 0.25
-        && mid <= 1.75
-        && wide >= 0.45
-        && wide <= 2.80;
-    if flat_panel {
-        score += 35.0;
-        let aspect = wide / mid.max(0.01);
+/// Computes `(world_center, world_extents, horizontal_screen_normal)` from entity transform + local AABB.
+pub fn compute_world_bounds_and_normal(
+    pos: Vec3,
+    basis: [Vec3; 3],
+    lmin: [f32; 3],
+    lmax: [f32; 3],
+) -> (Vec3, [f32; 3], Vec3) {
+    let mut wmin = [f32::MAX; 3];
+    let mut wmax = [f32::MIN; 3];
+    for ix in 0..2 {
+        for iy in 0..2 {
+            for iz in 0..2 {
+                let lx = if ix == 0 { lmin[0] } else { lmax[0] };
+                let ly = if iy == 0 { lmin[1] } else { lmax[1] };
+                let lz = if iz == 0 { lmin[2] } else { lmax[2] };
+                let wx = pos.x + basis[0].x * lx + basis[1].x * ly + basis[2].x * lz;
+                let wy = pos.y + basis[0].y * lx + basis[1].y * ly + basis[2].y * lz;
+                let wz = pos.z + basis[0].z * lx + basis[1].z * ly + basis[2].z * lz;
+                wmin[0] = wmin[0].min(wx);
+                wmax[0] = wmax[0].max(wx);
+                wmin[1] = wmin[1].min(wy);
+                wmax[1] = wmax[1].max(wy);
+                wmin[2] = wmin[2].min(wz);
+                wmax[2] = wmax[2].max(wz);
+            }
+        }
+    }
+    let center = Vec3::new(
+        (wmin[0] + wmax[0]) * 0.5,
+        (wmin[1] + wmax[1]) * 0.5,
+        (wmin[2] + wmax[2]) * 0.5,
+    );
+    let wex = [wmax[0] - wmin[0], wmax[1] - wmin[1], wmax[2] - wmin[2]];
+
+    // The screen normal is the horizontal entity axis corresponding to the thinner local XY extent.
+    let lx = lmax[0] - lmin[0];
+    let ly = lmax[1] - lmin[1];
+    let raw_n = if lx < ly { basis[0] } else { basis[1] };
+    let hlen = viper::glb::sqrt_f32(raw_n.x * raw_n.x + raw_n.y * raw_n.y);
+    let normal = if hlen > 1e-4 {
+        Vec3::new(raw_n.x / hlen, raw_n.y / hlen, 0.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    (center, wex, normal)
+}
+
+/// Computes the exact level eye-height Focus Camera `(cam_pos, look_target)` directly in front of
+/// the TV's screen center, on the viewer's side of the panel (never pointing at the floor!).
+pub fn compute_focus_camera(
+    screen_center: Vec3,
+    screen_normal: Vec3,
+    width_m: f32,
+    player_pos: Vec3,
+) -> (Vec3, Vec3) {
+    // Orient normal so it points toward the player's side of the TV screen.
+    let to_player_x = player_pos.x - screen_center.x;
+    let to_player_y = player_pos.y - screen_center.y;
+    let mut nx = screen_normal.x;
+    let mut ny = screen_normal.y;
+    let nlen = viper::glb::sqrt_f32(nx * nx + ny * ny);
+    if nlen > 1e-4 {
+        nx /= nlen;
+        ny /= nlen;
+    } else {
+        let plen = viper::glb::sqrt_f32(to_player_x * to_player_x + to_player_y * to_player_y);
+        if plen > 0.1 {
+            nx = to_player_x / plen;
+            ny = to_player_y / plen;
+        } else {
+            nx = 0.0;
+            ny = 1.0;
+        }
+    }
+    if nx * to_player_x + ny * to_player_y < 0.0 {
+        nx = -nx;
+        ny = -ny;
+    }
+    // Distance sized so a 1.25m 55" TV comfortably fills ~70% of a 46-deg FOV viewport.
+    let dist = (width_m * 1.15).clamp(1.05, 2.35);
+    let cam_pos = Vec3::new(
+        screen_center.x + nx * dist,
+        screen_center.y + ny * dist,
+        screen_center.z,
+    );
+    (cam_pos, screen_center)
+}
+
+/// Inputs for scoring a TV candidate (pure & host unit-testable).
+#[derive(Clone, Copy, Debug)]
+pub struct TvScoreInput {
+    pub world_extents: [f32; 3],
+    pub world_center_z: f32,
+    pub player_z: f32,
+    pub shader_count: usize,
+    pub distance: f32,
+    pub aim_dot: Option<f32>,
+    pub pool_type: u8,
+    pub model_hash: u64,
+    pub has_emissive_companion: bool,
+    pub has_screen_glass_shader: bool,
+}
+
+/// Scores a candidate prop for being a real vertical in-world TV screen.
+///
+/// Key invariants:
+/// - Preserves vertical Z (`world_extents[2]`) so horizontal rugs/mats/tables are rejected/penalized.
+/// - Strongly penalizes props on a different floor (`|wc.z - player_z| > 1.8m`).
+/// - Strongly rewards real TV signatures: verified TV model hash, co-located `T10` emissive screen,
+///   glossy screen-glass shader, vertical 16:9 / 4:3 panel dimensions, and direct crosshair aim!
+pub fn score_tv_candidate(inp: TvScoreInput) -> f32 {
+    let width = inp.world_extents[0].max(inp.world_extents[1]);
+    let depth = inp.world_extents[0].min(inp.world_extents[1]);
+    let height = inp.world_extents[2];
+
+    // Reject flat horizontal props (rugs, floor mats, tabletops, paper).
+    if height < 0.25 {
+        return -500.0;
+    }
+
+    let mut score = 0.0f32;
+    let aspect = width / height.max(0.01);
+
+    // Verified known Leonida TV model hash bonus.
+    if inp.model_hash == MODEL_JASON_LIVING_ROOM_TV {
+        score += 180.0;
+    }
+
+    // Co-located T10 TV-screen emissive companion (only real screen overlays, never light bulbs).
+    if inp.has_emissive_companion {
+        score += 130.0;
+    }
+
+    // Strongly penalize tall portrait props (floor lamps, doorways, pillars, cabinets).
+    let is_portrait = aspect < 0.95;
+    if is_portrait && inp.model_hash != MODEL_JASON_LIVING_ROOM_TV {
+        score -= 220.0;
+    }
+
+    // Penalize ultra-thin 1-shader wall posters / window panes (depth < 0.04m, 1 shader, no TV emissive).
+    if depth < 0.04 && inp.shader_count <= 1 && !inp.has_emissive_companion {
+        score -= 140.0;
+    }
+
+    // Vertical landscape flatscreen TV proportions (width 0.48..2.6m, height 0.28..1.65m, depth 0.04..0.45m, aspect >= 1.05).
+    let vertical_panel = width >= 0.48
+        && width <= 2.60
+        && height >= 0.28
+        && height <= 1.65
+        && depth >= 0.04
+        && depth <= 0.45
+        && aspect >= 1.05;
+    if vertical_panel {
+        score += 48.0;
         // Closest to 16:9 (1.778) or 4:3 (1.333)
         let diff_16_9 = (aspect - 1.778).abs();
         let diff_4_3 = (aspect - 1.333).abs();
         let best_diff = diff_16_9.min(diff_4_3);
-        if best_diff < 0.35 {
-            score += 25.0 * (1.0 - best_diff / 0.35);
+        if best_diff < 0.42 {
+            score += 32.0 * (1.0 - best_diff / 0.42);
         }
-        // Thin flatscreen bonus
-        if thin <= 0.22 {
-            score += 12.0;
+        if depth <= 0.26 {
+            score += 16.0;
         }
-    } else if wide >= 0.35 && wide <= 4.0 && mid >= 0.20 {
-        score += 8.0;
+    } else if width >= 0.40 && width <= 3.50 && height >= 0.28 && !is_portrait {
+        score += 6.0;
     }
 
-    // Multi-shader props (bezel + screen glass) are very frequently TVs/monitors.
-    if (2..=6).contains(&shader_count) {
-        score += 16.0;
-    } else if shader_count >= 1 {
-        score += 4.0;
+    // Multi-shader props (bezel + stand + screen glass, e.g. Jason's 7-shader TV).
+    if (2..=12).contains(&inp.shader_count) {
+        score += 22.0;
+    } else if inp.shader_count == 1 {
+        score -= 12.0;
     }
 
-    // Prefer dynamic objects over huge building chunks.
-    if !is_building {
-        score += 10.0;
+    if inp.has_screen_glass_shader && !is_portrait {
+        score += 20.0;
     }
 
-    // Proximity bonus (within 15 m).
-    score += (18.0 - distance).clamp(0.0, 18.0) * 1.4;
+    // Same-floor height check: player.z is ~1.0m above floor, so TVs sit in [player_z - 0.9, player_z + 1.2].
+    let dz = inp.world_center_z - inp.player_z;
+    if dz >= -0.95 && dz <= 1.25 {
+        score += 28.0;
+    } else if dz.abs() > 1.80 {
+        // Under the floor or upstairs — heavily penalize so we never lock onto another floor!
+        score -= 120.0;
+    } else {
+        score -= 15.0;
+    }
 
-    // Camera aim alignment bonus when player is looking right at the TV.
-    if let Some(dot) = aim_dot {
-        if dot > 0.5 {
-            score += (dot - 0.5) * 90.0;
+    // Prefer dynamic objects (`T4`) & static interior props (`T12`) over huge building shells (`T1`).
+    match inp.pool_type {
+        POOL_OBJECT => score += 12.0,
+        POOL_STATIC_PROP => score += 8.0,
+        POOL_EMISSIVE => score += 10.0,
+        _ => {}
+    }
+
+    // Proximity bonus (within 18 m).
+    score += (18.0 - inp.distance).clamp(0.0, 18.0) * 1.4;
+
+    // Crosshair aim alignment: strong boost for landscape panels (gentle nudge otherwise so
+    // looking past a floor lamp or window doesn't override a real TV).
+    if let Some(dot) = inp.aim_dot {
+        let aim_scale = if vertical_panel || inp.has_emissive_companion {
+            1.0
+        } else {
+            0.20
+        };
+        if dot > 0.90 {
+            score += (110.0 + (dot - 0.90) * 1100.0) * aim_scale;
+        } else if dot > 0.65 {
+            score += (dot - 0.65) * 200.0 * aim_scale;
         }
     }
 
     score
 }
 
-/// Scans nearby objects (and optionally buildings) around `center` within `radius` metres,
-/// returning TV candidates sorted best-first.
+/// Scans `T10` emissive TV-screen overlays within `radius` metres so TV props can pair with them.
+/// Explicitly filters out small lamp bulbs and tall light tubes so floor lamps never masquerade as TVs.
+fn scan_emissive_companions(center: Vec3, radius: f32) -> Vec<EmissiveCompanion> {
+    let mut out = Vec::new();
+    for ptr in walk_type_pool(POOL_EMISSIVE) {
+        let pos = unsafe { engine::position(ptr) };
+        let dist = pos.distance(center);
+        if !dist.is_finite() || dist > radius {
+            continue;
+        }
+        let Some(drw) = entity_drawable(ptr) else {
+            continue;
+        };
+        let sg = unsafe { rd::<usize>(drw + nm::DRAWABLE_SHADER_GROUP) }.unwrap_or(0);
+        if !plausible(sg) {
+            continue;
+        }
+        let shaders = shader_group_shaders(sg);
+        let has_screen_hash = shaders.iter().any(|&sh| {
+            shader_var_slot(sh, HASH_EMISSIVE_SCREEN_ALT, 0).is_some()
+                || shader_var_slot(sh, HASH_DYNAMIC_RT_TEX, 0).is_some()
+        });
+        let has_emissive_tex = has_screen_hash
+            || shaders
+                .iter()
+                .any(|&sh| shader_var_slot(sh, HASH_EMISSIVE_TEXTURE, 0).is_some());
+        if !has_emissive_tex {
+            continue;
+        }
+        let (wc, wex) = match read_local_aabb(ptr, drw) {
+            Some((mn, mx)) => {
+                let (c, e, _) = compute_world_bounds_and_normal(pos, entity_basis(ptr), mn, mx);
+                (c, e)
+            }
+            None => (pos, [0.0, 0.0, 0.0]),
+        };
+        let max_xy = wex[0].max(wex[1]);
+        // Filter out tiny lamp bulbs (0.03..0.17m) and tall vertical fluorescent tubes (0.03x0.03x1.0m).
+        if !has_screen_hash && (max_xy < 0.25 || wex[2] > max_xy * 1.5) {
+            continue;
+        }
+        let mh = unsafe {
+            rd::<usize>(ptr + g::entity::ARCHETYPE)
+                .and_then(|a| rd::<u64>(a + g::archetype::MODEL_HASH))
+                .unwrap_or(0)
+        };
+        out.push(EmissiveCompanion {
+            entity_ptr: ptr,
+            pool_type: POOL_EMISSIVE,
+            model_hash: mh,
+            drawable: drw,
+            shader_group: sg,
+            world_center: wc,
+        });
+    }
+    out
+}
+
+/// Scans nearby TV/monitor props across `T4` (Objects), `T12` (Static Props), and optionally
+/// `T1` (Buildings), pairing any co-located `T10` emissive screen companions.
 pub fn scan_nearby_tvs(
     center: Vec3,
     cam_pos: Option<Vec3>,
@@ -446,12 +949,20 @@ pub fn scan_nearby_tvs(
     radius: f32,
     include_buildings: bool,
 ) -> Vec<TvCandidate> {
+    let companions = scan_emissive_companions(center, radius + 1.0);
     let mut out = Vec::new();
-    let mut scan_pool = |pool: Pool, is_building: bool| {
-        for ptr in pool.live() {
+
+    let pools: &[u8] = if include_buildings {
+        &[POOL_OBJECT, POOL_STATIC_PROP, POOL_BUILDING]
+    } else {
+        &[POOL_OBJECT, POOL_STATIC_PROP]
+    };
+
+    for &pool_type in pools {
+        for ptr in walk_type_pool(pool_type) {
             let pos = unsafe { engine::position(ptr) };
-            let dist = pos.distance(center);
-            if dist > radius || dist < 0.01 {
+            let dist_pos = pos.distance(center);
+            if !dist_pos.is_finite() || dist_pos > radius || dist_pos < 0.01 {
                 continue;
             }
             let Some(drw) = entity_drawable(ptr) else {
@@ -465,7 +976,6 @@ pub fn scan_nearby_tvs(
             if shaders.is_empty() {
                 continue;
             }
-            // Must have at least one bindable diffuse/screen/emissive sampler.
             let has_sampler = shaders.iter().any(|&sh| {
                 TV_SAMPLER_HASHES
                     .iter()
@@ -474,14 +984,28 @@ pub fn scan_nearby_tvs(
             if !has_sampler {
                 continue;
             }
-            let extents = drawable_extents(drw);
-            // Skip tiny clutter (< 25 cm) or massive terrain/building shells (> 4.5 m).
-            if extents[2] < 0.25 || extents[2] > 4.5 {
+            let Some((lmin, lmax)) = read_local_aabb(ptr, drw) else {
+                continue;
+            };
+            let basis = entity_basis(ptr);
+            let (world_center, world_extents, screen_normal) =
+                compute_world_bounds_and_normal(pos, basis, lmin, lmax);
+
+            let width = world_extents[0].max(world_extents[1]);
+            let height = world_extents[2];
+            // Skip tiny clutter (< 35 cm), massive walls (> 4.0 m), and flat horizontal floor props (< 25 cm tall).
+            if width < 0.35 || width > 4.0 || height < 0.25 || height > 2.5 {
                 continue;
             }
+
+            let dist = world_center.distance(center);
             let aim_dot = match (cam_pos, cam_fwd) {
                 (Some(cp), Some(cf)) => {
-                    let to = Vec3::new(pos.x - cp.x, pos.y - cp.y, pos.z - cp.z);
+                    let to = Vec3::new(
+                        world_center.x - cp.x,
+                        world_center.y - cp.y,
+                        world_center.z - cp.z,
+                    );
                     let len = viper::glb::sqrt_f32(to.x * to.x + to.y * to.y + to.z * to.z);
                     if len > 0.1 {
                         Some((to.x * cf.x + to.y * cf.y + to.z * cf.z) / len)
@@ -491,34 +1015,72 @@ pub fn scan_nearby_tvs(
                 }
                 _ => None,
             };
+
             let mh = unsafe {
                 rd::<usize>(ptr + g::entity::ARCHETYPE)
                     .and_then(|a| rd::<u64>(a + g::archetype::MODEL_HASH))
                     .unwrap_or(0)
             };
-            let score = score_tv_candidate(extents, shaders.len(), dist, aim_dot, is_building);
+
+            // Check for a co-located T10 emissive screen companion within 0.55 m.
+            let companion = companions
+                .iter()
+                .filter(|c| c.world_center.distance(world_center) <= 0.55)
+                .min_by(|a, b| {
+                    a.world_center
+                        .distance(world_center)
+                        .total_cmp(&b.world_center.distance(world_center))
+                })
+                .cloned();
+            let has_emissive_companion = companion.is_some()
+                || (width >= height * 1.05
+                    && shaders.iter().any(|&sh| {
+                        shader_var_slot(sh, HASH_EMISSIVE_TEXTURE, 0).is_some()
+                            || shader_var_slot(sh, HASH_EMISSIVE_SCREEN_ALT, 0).is_some()
+                            || shader_var_slot(sh, HASH_DYNAMIC_RT_TEX, 0).is_some()
+                    }));
+            let has_screen_glass_shader = shaders.iter().any(|&sh| {
+                shader_var_slot(sh, HASH_GLASS_SCREEN_A, 0).is_some()
+                    || shader_var_slot(sh, HASH_GLASS_SCREEN_B, 0).is_some()
+            });
+
+            let score = score_tv_candidate(TvScoreInput {
+                world_extents,
+                world_center_z: world_center.z,
+                player_z: center.z,
+                shader_count: shaders.len(),
+                distance: dist,
+                aim_dot,
+                pool_type,
+                model_hash: mh,
+                has_emissive_companion,
+                has_screen_glass_shader,
+            });
+            if score < -100.0 {
+                continue;
+            }
+
             out.push(TvCandidate {
                 entity_ptr: ptr,
-                is_building,
+                pool_type,
                 model_hash: mh,
                 pos,
+                world_center,
+                world_extents,
+                screen_normal,
                 distance: dist,
                 drawable: drw,
                 shader_group: sg,
                 shader_count: shaders.len(),
-                extents,
+                has_emissive_companion,
+                has_screen_glass_shader,
+                companion,
                 score,
             });
         }
-    };
-
-    scan_pool(Pool::Objects, false);
-    if include_buildings {
-        scan_pool(Pool::Buildings, true);
     }
 
     out.sort_by(|a, b| b.score.total_cmp(&a.score));
-    // Deduplicate identical shader_group addresses while keeping closest instance.
     let mut dedup: Vec<TvCandidate> = Vec::new();
     for c in out {
         if !dedup.iter().any(|x| x.shader_group == c.shader_group) {

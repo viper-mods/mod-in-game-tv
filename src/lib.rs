@@ -28,7 +28,7 @@ use core::cell::RefCell;
 use viper::camera::Camera;
 use viper::controls;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
-use viper::{Flow, Game, Mod, Result, Vec3};
+use viper::{Flow, Game, Mod, Result};
 use viper_rt::math;
 use viper_rt::sys;
 use viper_rt::win32;
@@ -38,7 +38,8 @@ use channels::BroadcastChannel;
 use gpu_tex::{AspectMode, BlitParams, PipMode, Resolution, TvGpuSurface};
 use media::{MediaKind, MediaLibrary};
 use tv_target::{
-    scan_nearby_tvs, ActiveTvBinding, ShaderTarget, TvCandidate, SAFEHOUSE_SPOTS,
+    compute_focus_camera, scan_nearby_tvs, ActiveTvBinding, ShaderTarget, TvCandidate,
+    SAFEHOUSE_SPOTS,
 };
 use vsrf::{VsrfConsumer, VsrfFrame};
 
@@ -258,7 +259,8 @@ struct TvState {
     last_window_scan_ms: u64,
     picture_dirty: bool,
     tick_started: bool,
-    first_bind_logged: bool,
+    last_logged_model: u64,
+    manual_lock: bool,
 }
 
 impl TvState {
@@ -287,7 +289,8 @@ impl TvState {
             last_window_scan_ms: 0,
             picture_dirty: true,
             tick_started: false,
-            first_bind_logged: false,
+            last_logged_model: 0,
+            manual_lock: false,
         }
     }
 
@@ -321,7 +324,7 @@ impl TvState {
             let _ = self.surface.ensure(self.cfg.resolution);
             self.picture_dirty = true;
             if self.cfg.auto_lock && self.binding.is_none() {
-                let _ = self.lock_best_nearby(g);
+                let _ = self.auto_lock_best_nearby(g);
             }
             if self.cfg.source == TvSource::Capture {
                 self.auto_attach_window(sys::now_ms());
@@ -382,15 +385,24 @@ impl TvState {
             }
         }
         if let Some(b) = ActiveTvBinding::bind(cand, target, img) {
-            if !self.first_bind_logged {
-                self.first_bind_logged = true;
+            if self.last_logged_model != b.candidate.model_hash {
+                self.last_logged_model = b.candidate.model_hash;
                 viper::log!(
-                    "in-game-tv: locked onto {} (model={:#x}, dist={:.2}m, shaders={}, slots_bound={})",
+                    "in-game-tv: locked onto {} (pool=T{}, model={:#x}, dist={:.2}m, wc=({:.2},{:.2},{:.2}), wex=({:.2}x{:.2}x{:.2}m), score={:.1}, shaders={}, slots_bound={}, companion_slots={})",
                     b.candidate.short_label(),
+                    b.candidate.pool_type,
                     b.candidate.model_hash,
                     b.candidate.distance,
+                    b.candidate.world_center.x,
+                    b.candidate.world_center.y,
+                    b.candidate.world_center.z,
+                    b.candidate.world_extents[0],
+                    b.candidate.world_extents[1],
+                    b.candidate.world_extents[2],
+                    b.candidate.score,
                     b.candidate.shader_count,
-                    b.bound_slot_count()
+                    b.bound_slot_count(),
+                    b.companion_slot_count()
                 );
             }
             self.binding = Some(b);
@@ -407,6 +419,35 @@ impl TvState {
         }
         let best = self.candidates[0].clone();
         self.cand_cursor = 0;
+        self.manual_lock = true;
+        self.bind_candidate(g, best)
+    }
+
+    /// Auto-locks only onto genuine TV-like panels (`score >= 60.0`), and upgrades an earlier
+    /// tentative lock when a confirmed TV (such as Jason's 55" TV) streams in.
+    fn auto_lock_best_nearby(&mut self, g: &Game<'_>) -> bool {
+        if self.refresh_candidates(g) == 0 {
+            return false;
+        }
+        let best = &self.candidates[0];
+        if best.score < 60.0 && !best.is_confirmed_tv() {
+            return false;
+        }
+        if let Some(cur) = self.binding.as_ref() {
+            if cur.candidate.entity_ptr == best.entity_ptr
+                && cur.candidate.shader_group == best.shader_group
+            {
+                return false;
+            }
+            let upgrade = (best.is_confirmed_tv() && !cur.candidate.is_confirmed_tv())
+                || (best.score > cur.candidate.score + 40.0);
+            if !upgrade {
+                return false;
+            }
+        }
+        let best = best.clone();
+        self.cand_cursor = 0;
+        self.manual_lock = false;
         self.bind_candidate(g, best)
     }
 
@@ -420,6 +461,7 @@ impl TvState {
         self.cand_cursor = (self.cand_cursor + 1) % self.candidates.len();
         let cand = self.candidates[self.cand_cursor].clone();
         let label = cand.short_label();
+        self.manual_lock = true;
         if self.bind_candidate(g, cand) {
             Some(label)
         } else {
@@ -505,30 +547,38 @@ impl TvState {
         self.focus_mode = true;
         self.esc_was_down = win32::async_key_down(0x1B);
 
-        // Position a comfortable viewing camera pointed at the locked TV (if we have one).
-        if let (Some(b), Ok(player)) = (self.binding.as_ref(), g.player()) {
+        // Position a level, eye-height viewing camera directly in front of the TV's true 3D screen
+        // center on the viewer's side of the panel (never aiming at the floor or pivot!).
+        let target_cand = if let Some(b) = self.binding.as_ref() {
+            Some(b.candidate.clone())
+        } else {
+            if self.candidates.is_empty() {
+                self.refresh_candidates(g);
+            }
+            self.candidates.first().cloned()
+        };
+        if let (Some(cand), Ok(player)) = (target_cand, g.player()) {
             if let Ok(ppos) = player.position() {
-                let tv_pos = b.candidate.pos;
-                let mut dx = ppos.x - tv_pos.x;
-                let mut dy = ppos.y - tv_pos.y;
-                let horiz = viper::glb::sqrt_f32(dx * dx + dy * dy);
-                if horiz > 0.15 {
-                    dx /= horiz;
-                    dy /= horiz;
-                } else {
-                    dx = 0.0;
-                    dy = 1.0;
-                }
-                let view_dist = (b.candidate.extents[2] * 1.45).clamp(1.15, 2.6);
-                let cam_pos = Vec3::new(
-                    tv_pos.x + dx * view_dist,
-                    tv_pos.y + dy * view_dist,
-                    tv_pos.z + 0.08,
+                let (cam_pos, look_target) = compute_focus_camera(
+                    cand.world_center,
+                    cand.screen_normal,
+                    cand.width_m(),
+                    ppos,
                 );
-                let rot = math::look_rotation(cam_pos, tv_pos);
-                if let Ok(cam) = g.create_camera(cam_pos, rot, 48.0) {
-                    let _ = cam.look_at(cam_pos, tv_pos);
+                let rot = math::look_rotation(cam_pos, look_target);
+                if let Ok(cam) = g.create_camera(cam_pos, rot, 46.0) {
+                    let _ = cam.look_at(cam_pos, look_target);
                     let _ = g.render_cameras(&cam, 380);
+                    viper::log!(
+                        "in-game-tv: focus camera pos=({:.2},{:.2},{:.2}) -> screen_center=({:.2},{:.2},{:.2}) ({})",
+                        cam_pos.x,
+                        cam_pos.y,
+                        cam_pos.z,
+                        look_target.x,
+                        look_target.y,
+                        look_target.z,
+                        cand.short_label()
+                    );
                     self.focus_cam = Some(cam);
                 }
             }
@@ -577,15 +627,33 @@ impl TvState {
             }
         }
 
-        // Validate existing TV binding; auto-acquire nearby TV if lost or unset.
+        // Validate existing TV binding; auto-acquire or upgrade when a real TV streams in.
         if let Some(b) = self.binding.as_ref() {
             if !b.still_alive() {
+                let mh = b.candidate.model_hash;
+                viper::log!("in-game-tv: bound TV streamed out (model={:#x}), releasing", mh);
                 self.binding = None;
+                self.manual_lock = false;
+                self.last_logged_model = 0;
             }
         }
-        if self.binding.is_none() && self.cfg.auto_lock && now.saturating_sub(self.last_scan_ms) >= 1500 {
-            self.last_scan_ms = now;
-            let _ = self.lock_best_nearby(g);
+        if self.cfg.auto_lock && !self.manual_lock {
+            let need_scan = match self.binding.as_ref() {
+                None => now.saturating_sub(self.last_scan_ms) >= 1500,
+                Some(b) => {
+                    let far = g
+                        .player()
+                        .ok()
+                        .and_then(|p| p.position().ok())
+                        .is_some_and(|p| p.distance(b.candidate.world_center) > 16.0);
+                    (!b.candidate.is_confirmed_tv() || far)
+                        && now.saturating_sub(self.last_scan_ms) >= 2500
+                }
+            };
+            if need_scan {
+                self.last_scan_ms = now;
+                let _ = self.auto_lock_best_nearby(g);
+            }
         }
 
         // Frame pacing.
@@ -814,7 +882,9 @@ fn register(m: &mut Mod) {
             let _ = p.teleport(spot.pos);
         }
         let mut s = st.borrow_mut();
+        s.manual_lock = false;
         if s.cfg.enabled {
+            s.restore_tv();
             s.last_scan_ms = 0;
         }
         g.notify("Teleported to Jason's House TV")
@@ -1340,7 +1410,14 @@ impl MenuHandler for TvMenu {
                         if let Ok(p) = g.player() {
                             let _ = p.teleport(spot.pos);
                         }
-                        self.0.borrow_mut().last_scan_ms = 0;
+                        {
+                            let mut s = self.0.borrow_mut();
+                            s.manual_lock = false;
+                            if s.cfg.enabled {
+                                s.restore_tv();
+                                s.last_scan_ms = 0;
+                            }
+                        }
                         let _ = g.notify(&format!("Teleported to {}", spot.name));
                     } else {
                         let c_idx = r - tp_end;
@@ -1352,6 +1429,7 @@ impl MenuHandler for TvMenu {
                                 if !s.cfg.enabled {
                                     s.set_power(g, true);
                                 }
+                                s.manual_lock = true;
                                 s.bind_candidate(g, c)
                             };
                             if ok {
@@ -1430,10 +1508,14 @@ impl MenuHandler for TvMenu {
 mod tests {
     use super::*;
     use alloc::vec;
+    use viper::Vec3;
     use capture::{classify_window, fit_capture_dims, pick_best_window, rank_windows, WindowCategory};
     use gpu_tex::{blit_frame_rgba, compute_aspect_rects};
     use media::{classify_media_filename, decode_image_rgba8, downsample_if_needed, DecodedImage};
-    use tv_target::score_tv_candidate;
+    use tv_target::{
+        compute_focus_camera, score_tv_candidate, TvScoreInput, MODEL_JASON_LIVING_ROOM_TV,
+        POOL_OBJECT,
+    };
     use vsrf::{parse_vsrf_header, poll_vsrf_region, VSRF_MAGIC, VSRF_VERSION};
 
     #[test]
@@ -1540,12 +1622,130 @@ mod tests {
     }
 
     #[test]
-    fn tv_candidate_scoring_prefers_aimed_flat_panel_tv_over_clutter() {
-        // Flat 16:9 TV prop (thin=0.12m, h=0.72m, w=1.28m, 3 shaders, 2.5m away, dead-center aim)
-        let tv = score_tv_candidate([0.12, 0.72, 1.28], 3, 2.5, Some(0.98), false);
-        // Boxy table/fridge behind player (1.0 x 1.0 x 1.2m, 1 shader, 6m away)
-        let box_prop = score_tv_candidate([1.0, 1.0, 1.2], 1, 6.0, Some(-0.4), false);
-        assert!(tv > box_prop + 40.0, "tv={tv} box={box_prop}");
+    fn tv_candidate_scoring_prefers_real_tv_over_floor_and_underfloor_props() {
+        // Jason's real 55" living-room TV: T4 0x5e8929157760868e, wex=(0.19, 1.25, 0.77),
+        // 7 shaders, co-located T10 emissive screen companion, same floor (z=6.62 vs player z=7.02).
+        let jason_tv = score_tv_candidate(TvScoreInput {
+            world_extents: [0.19, 1.25, 0.77],
+            world_center_z: 6.62,
+            player_z: 7.02,
+            shader_count: 7,
+            distance: 5.08,
+            aim_dot: None,
+            pool_type: POOL_OBJECT,
+            model_hash: MODEL_JASON_LIVING_ROOM_TV,
+            has_emissive_companion: true,
+            has_screen_glass_shader: true,
+        });
+        // Under-floor false positive from v0.1.0 (Prop #b23b at z=4.53, 2.5m below floor).
+        let under_floor = score_tv_candidate(TvScoreInput {
+            world_extents: [0.12, 0.85, 0.46],
+            world_center_z: 4.53,
+            player_z: 7.02,
+            shader_count: 2,
+            distance: 7.1,
+            aim_dot: None,
+            pool_type: POOL_OBJECT,
+            model_hash: 0x5423_CD55_9683_B23B,
+            has_emissive_companion: false,
+            has_screen_glass_shader: false,
+        });
+        // Flat horizontal rug / coffee tabletop (height = 0.04m < 0.25m -> rejected).
+        let floor_rug = score_tv_candidate(TvScoreInput {
+            world_extents: [1.50, 0.90, 0.04],
+            world_center_z: 6.00,
+            player_z: 7.02,
+            shader_count: 2,
+            distance: 1.5,
+            aim_dot: Some(0.95),
+            pool_type: POOL_OBJECT,
+            model_hash: 0x1111_2222_3333_4444,
+            has_emissive_companion: false,
+            has_screen_glass_shader: false,
+        });
+        // Generic vertical flat-panel TV the player is looking straight at (aim_dot = 0.99).
+        let aimed_tv = score_tv_candidate(TvScoreInput {
+            world_extents: [0.12, 1.28, 0.72],
+            world_center_z: 7.10,
+            player_z: 7.02,
+            shader_count: 3,
+            distance: 2.5,
+            aim_dot: Some(0.99),
+            pool_type: POOL_OBJECT,
+            model_hash: 0xAAAA_BBBB_CCCC_DDDD,
+            has_emissive_companion: false,
+            has_screen_glass_shader: true,
+        });
+        // Boxy furniture behind player.
+        let box_prop = score_tv_candidate(TvScoreInput {
+            world_extents: [1.0, 1.0, 1.2],
+            world_center_z: 6.60,
+            player_z: 7.02,
+            shader_count: 1,
+            distance: 6.0,
+            aim_dot: Some(-0.4),
+            pool_type: POOL_OBJECT,
+            model_hash: 0x9999,
+            has_emissive_companion: false,
+            has_screen_glass_shader: false,
+        });
+
+        // Tall portrait floor lamp (0.41x0.29x1.48m) even if aimed directly at.
+        let floor_lamp = score_tv_candidate(TvScoreInput {
+            world_extents: [0.41, 0.29, 1.48],
+            world_center_z: 6.69,
+            player_z: 7.02,
+            shader_count: 2,
+            distance: 1.84,
+            aim_dot: Some(0.99),
+            pool_type: POOL_OBJECT,
+            model_hash: 0x9469_EA1A_5C6C_D2AD,
+            has_emissive_companion: false,
+            has_screen_glass_shader: false,
+        });
+        // Ultra-thin 2cm 1-shader wall poster / window pane.
+        let wall_window = score_tv_candidate(TvScoreInput {
+            world_extents: [1.82, 0.02, 0.88],
+            world_center_z: 6.52,
+            player_z: 7.02,
+            shader_count: 1,
+            distance: 2.0,
+            aim_dot: Some(0.95),
+            pool_type: tv_target::POOL_STATIC_PROP,
+            model_hash: 0x511A_9959_996B_15E4,
+            has_emissive_companion: false,
+            has_screen_glass_shader: false,
+        });
+
+        assert!(floor_rug <= -500.0, "flat floor prop must be rejected: {floor_rug}");
+        assert!(floor_lamp < 0.0, "tall portrait floor lamp must be penalized: {floor_lamp}");
+        assert!(wall_window < 0.0, "2cm 1-shader wall pane must be penalized: {wall_window}");
+        assert!(
+            jason_tv > under_floor + 200.0,
+            "jason_tv={jason_tv} under_floor={under_floor}"
+        );
+        assert!(aimed_tv > box_prop + 150.0, "aimed_tv={aimed_tv} box={box_prop}");
+    }
+
+    #[test]
+    fn focus_camera_frames_screen_center_level_on_viewer_side() {
+        let screen_center = Vec3::new(-2351.61, -5527.26, 6.62);
+        // Normal stored with +X sign, player standing in living room on -X side.
+        let screen_normal = Vec3::new(1.0, 0.0, 0.0);
+        let player_pos = Vec3::new(-2353.30, -5527.26, 7.02);
+
+        let (cam_pos, look_target) =
+            compute_focus_camera(screen_center, screen_normal, 1.25, player_pos);
+
+        // Camera must be level with the exact screen center Z (pitch == 0, never pointing at floor).
+        assert!((cam_pos.z - screen_center.z).abs() < 1e-5);
+        assert_eq!(look_target, screen_center);
+        // Camera must be placed on the player's side (-X of TV), ~1.44m in front of screen.
+        assert!(cam_pos.x < screen_center.x - 1.0 && cam_pos.x > screen_center.x - 2.0);
+        assert!((cam_pos.y - screen_center.y).abs() < 1e-4);
+
+        let rot = math::look_rotation(cam_pos, look_target);
+        assert!(rot.pitch.abs() < 1e-4, "focus pitch should be level: {}", rot.pitch);
     }
 
     #[test]
