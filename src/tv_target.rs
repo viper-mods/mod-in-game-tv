@@ -25,6 +25,27 @@ pub const POOL_STATIC_PROP: u8 = 12; // Static interior props (CDummyObject)
 /// Verified 64-bit model hash of Jason's 55-inch living-room flatscreen TV (`1.25x0.77x0.19m`).
 pub const MODEL_JASON_LIVING_ROOM_TV: u64 = 0x5E89_2915_7760_868E;
 
+/// Verified world-space screen center of Jason's 55-inch living-room TV.
+pub const JASON_TV_WORLD_CENTER: Vec3 = Vec3::new(-2351.61, -5527.26, 6.62);
+
+/// Maximum horizontal distance (m) from the TV within which Smart Player-Side Auto-Facing
+/// aligns the Focus Camera to the player's side of the screen plane.
+pub const FOCUS_PLAYER_AUTO_FACE_MAX_DIST_M: f32 = 12.0;
+/// Minimum signed perpendicular offset (m) from the screen plane before trusting player side
+/// (avoids flipping noisily when standing dead edge-on beside the bezel).
+pub const FOCUS_PLAYER_SIDE_EPS_M: f32 = 0.12;
+/// Small-room-safe Focus Camera distance bounds (m) for 46-degree vertical FOV framing.
+pub const FOCUS_MIN_DIST_M: f32 = 0.95;
+pub const FOCUS_MAX_DIST_M: f32 = 1.75;
+/// Minimum safe pullback distance (m) when a tight room wall/window forces pulling closer.
+pub const FOCUS_TIGHT_MIN_DIST_M: f32 = 0.48;
+/// Clearance kept between the Focus Camera and any room wall/window hit by raycast (m).
+pub const FOCUS_WALL_MARGIN_M: f32 = 0.28;
+/// If the default side hits a wall/window closer than this while the opposite side is open room,
+/// prefer the open room side when the player is far or edge-on.
+pub const FOCUS_WALL_BLOCKED_THRESH_M: f32 = 0.65;
+pub const FOCUS_OPEN_ROOM_MIN_M: f32 = 0.95;
+
 /// Known RAGE9 emissive / screen / RT texture variable hashes.
 pub const HASH_EMISSIVE_TEXTURE: u32 = 0xAD65_ABA5; // joaat("EmissiveTexture")
 pub const HASH_EMISSIVE_SCREEN_ALT: u32 = 0xE5B0_43D3; // Found on Jason's TV T10 emissive screen
@@ -50,6 +71,9 @@ pub struct SafehouseSpot {
     pub id: &'static str,
     pub name: &'static str,
     pub pos: Vec3,
+    /// Optional world-space point (such as a verified TV screen center) to turn the player toward
+    /// immediately after teleporting.
+    pub look_at: Option<Vec3>,
 }
 
 pub const SAFEHOUSE_SPOTS: &[SafehouseSpot] = &[
@@ -58,36 +82,43 @@ pub const SAFEHOUSE_SPOTS: &[SafehouseSpot] = &[
         name: "Jason's Living Room TV",
         // Front screen side (+X) directly facing Jason's 55" living-room TV at (-2351.61, -5527.26, 6.62).
         pos: Vec3::new(-2349.85, -5527.26, 7.02),
+        look_at: Some(JASON_TV_WORLD_CENTER),
     },
     SafehouseSpot {
         id: "jason_house_bedroom",
         name: "Jason's House (Bedroom)",
         pos: Vec3::new(-2352.71, -5522.37, 7.02),
+        look_at: None,
     },
     SafehouseSpot {
         id: "ch4_hotel_suite_701",
         name: "Ch.4 Hotel - Suite 701",
         pos: Vec3::new(2001.47, 1588.82, 25.72),
+        look_at: None,
     },
     SafehouseSpot {
         id: "watson_bay",
         name: "Watson Bay Safehouse",
         pos: Vec3::new(-2202.06, -5238.58, 3.50),
+        look_at: None,
     },
     SafehouseSpot {
         id: "raul_houseboat",
         name: "Raul's Houseboat",
         pos: Vec3::new(-785.47, -1984.69, 1.31),
+        look_at: None,
     },
     SafehouseSpot {
         id: "big_day_motel",
         name: "Big Day Motel",
         pos: Vec3::new(-2787.20, 4519.99, 24.24),
+        look_at: None,
     },
     SafehouseSpot {
         id: "sunrise_motel",
         name: "Sunrise Motel",
         pos: Vec3::new(-947.42, -930.32, 3.20),
+        look_at: None,
     },
 ];
 
@@ -114,11 +145,10 @@ pub struct TvCandidate {
     /// World-space AABB dimensions `(size_x, size_y, size_z)` preserving Z as vertical height.
     pub world_extents: [f32; 3],
     /// Unit horizontal normal perpendicular to the TV's screen face (points out of the front screen
-    /// when `has_canonical_front` is true).
+    /// along RAGE's `-Forward` (`-basis[1]`) convention when `has_canonical_front` is true).
     pub screen_normal: Vec3,
-    /// True when `screen_normal` came from the prop's canonical RAGE `+Forward` (`basis[1]`) axis
-    /// (thin along local Y, e.g. Jason's TV) or a co-located emissive screen offset, so Focus
-    /// Camera should trust this front face instead of flipping to whichever side the player stood on.
+    /// True when `screen_normal` came from the prop's canonical RAGE `-Forward` (`-basis[1]`) axis
+    /// (thin along local Y) or a co-located `T10` emissive screen offset.
     pub has_canonical_front: bool,
     pub distance: f32,
     pub drawable: usize,
@@ -786,9 +816,10 @@ fn entity_basis(ptr: usize) -> [Vec3; 3] {
 /// Computes `(world_center, world_extents, horizontal_screen_normal, has_canonical_front)` from
 /// entity transform + local AABB.
 ///
-/// In RAGE (`GTA V` / `GTA VI`), TV props modeled wide along local X and thin along local Y
-/// (`ly < lx`, including Jason's 55" TV `0x5e8929157760868e`) have their front screen facing
-/// `+Forward` (`basis[1]`).
+/// In RAGE (`GTA V` / `GTA VI` / 3ds Max prop export convention), TV and monitor props modeled wide
+/// along local X and thin along local Y (`ly < lx`, including Jason's 55" TV `0x5e8929157760868e`
+/// and hotel/motel flatscreens) have their front glass screen facing **`-Forward` (`-basis[1]`)**,
+/// whereas `+basis[1]` points out the rear VESA mount / wall / exterior window!
 pub fn compute_world_bounds_and_normal(
     pos: Vec3,
     basis: [Vec3; 3],
@@ -823,11 +854,15 @@ pub fn compute_world_bounds_and_normal(
     let wex = [wmax[0] - wmin[0], wmax[1] - wmin[1], wmax[2] - wmin[2]];
 
     // The screen normal is the horizontal entity axis corresponding to the thinner local XY extent.
-    // When thin along local Y (`ly < lx`), `basis[1]` (+Forward) is RAGE's canonical front face!
+    // When thin along local Y (`ly < lx`), `-basis[1]` (-Forward) is RAGE's canonical front screen!
     let lx = lmax[0] - lmin[0];
     let ly = lmax[1] - lmin[1];
     let has_canonical_front = ly < lx;
-    let raw_n = if lx < ly { basis[0] } else { basis[1] };
+    let raw_n = if lx < ly {
+        basis[0]
+    } else {
+        Vec3::new(-basis[1].x, -basis[1].y, -basis[1].z)
+    };
     let hlen = viper::glb::sqrt_f32(raw_n.x * raw_n.x + raw_n.y * raw_n.y);
     let normal = if hlen > 1e-4 {
         Vec3::new(raw_n.x / hlen, raw_n.y / hlen, 0.0)
@@ -837,14 +872,161 @@ pub fn compute_world_bounds_and_normal(
     (center, wex, normal, has_canonical_front)
 }
 
+/// Refines `screen_normal` using a co-located `T10` emissive screen overlay's offset from the
+/// TV body center when the offset along the screen normal is geometrically clear (>= 1.5 cm).
+pub fn orient_normal_with_companion(
+    tv_center: Vec3,
+    screen_normal: Vec3,
+    has_canonical_front: bool,
+    companion_center: Option<Vec3>,
+) -> (Vec3, bool) {
+    let Some(cc) = companion_center else {
+        return (screen_normal, has_canonical_front);
+    };
+    let dot = (cc.x - tv_center.x) * screen_normal.x + (cc.y - tv_center.y) * screen_normal.y;
+    if dot <= -0.015 {
+        (Vec3::new(-screen_normal.x, -screen_normal.y, 0.0), true)
+    } else if dot >= 0.015 {
+        (screen_normal, true)
+    } else {
+        (screen_normal, has_canonical_front)
+    }
+}
+
+/// Optional wall/window clearance distances (in metres from `screen_center`) along `+screen_normal`
+/// (`front_hit_m`) and `-screen_normal` (`back_hit_m`), measured via `Game::raycast(..., Hits::MAP)`.
+/// `None` means no static wall or window was hit within the probe range.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FocusClearance {
+    pub front_hit_m: Option<f32>,
+    pub back_hit_m: Option<f32>,
+}
+
+/// Desired small-room-safe Focus Camera distance (m) for a TV of width `width_m` at 46-deg FOV.
+pub fn desired_focus_distance(width_m: f32) -> f32 {
+    (width_m * 0.98).clamp(FOCUS_MIN_DIST_M, FOCUS_MAX_DIST_M)
+}
+
+/// Clamps `desired_dist` against a raycast wall/window hit (`wall_hit_m`) so the Focus Camera
+/// stays inside tight hotel/motel rooms and never clips through walls or windows.
+pub fn clamp_focus_distance(desired_dist: f32, wall_hit_m: Option<f32>) -> f32 {
+    match wall_hit_m {
+        Some(hit_m) if hit_m.is_finite() && hit_m > 0.0 => {
+            if hit_m < desired_dist + FOCUS_WALL_MARGIN_M {
+                (hit_m - FOCUS_WALL_MARGIN_M).clamp(FOCUS_TIGHT_MIN_DIST_M, desired_dist)
+            } else {
+                desired_dist
+            }
+        }
+        _ => desired_dist,
+    }
+}
+
 /// Computes the exact level eye-height Focus Camera `(cam_pos, look_target)` directly in front of
-/// the TV's front glass screen (never staring at the VESA mount/back panel!).
+/// the TV's front glass screen (never staring at the rear VESA mount or clipping outside a window!).
 ///
-/// - When `has_canonical_front` is `true`, trusts the TV's canonical `+Forward` front normal
-///   regardless of whether the player stood behind the TV when activating Focus Mode.
-/// - When `has_canonical_front` is `false` (ambiguous thin-along-X prop), orients toward
-///   `player_pos`.
-/// - `flip_side = true` explicitly flips to the opposite side (for user override on unusual props).
+/// Orientation & room-safety hierarchy:
+/// 1. Starts from `screen_normal` (defaulting to RAGE's `-basis[1]` front face, refined by any
+///    co-located `T10` emissive screen offset).
+/// 2. **Smart Player-Side Auto-Facing**: If the player is within `12 m` horizontally and clearly on
+///    one side of the TV plane (`|dot| >= 0.12 m`), automatically orients the camera to the
+///    player's side whenever `dot(screen_normal, player_pos - screen_center) < 0` — guaranteeing
+///    that even a TV backed against an exterior hotel window or a model with inverted local axes
+///    always frames the front screen from inside the room!
+/// 3. **Open-Room Wall-Clearance Tiebreaker**: When the player is edge-on or > 12 m away, if
+///    raycast clearance shows `+screen_normal` immediately hits a wall/window (`< 0.65 m`) while
+///    `-screen_normal` opens into a room (`>= 0.95 m` or clear), picks the open room side.
+/// 4. **Explicit `Flip Focus Side` Override**: When `flip_side == true`, cleanly flips to the exact
+///    opposite side (`+1` <-> `-1`) of the resolved direction.
+/// 5. **Small-Room / Window-Safe Distance**: Uses a tight-interior-friendly distance curve
+///    (`0.95..1.75 m`) and clamps against any raycast wall/window hit on the chosen side with a
+///    `0.28 m` safety margin.
+pub fn compute_focus_camera_with_clearance(
+    screen_center: Vec3,
+    screen_normal: Vec3,
+    has_canonical_front: bool,
+    flip_side: bool,
+    width_m: f32,
+    player_pos: Vec3,
+    clearance: FocusClearance,
+) -> (Vec3, Vec3) {
+    let to_player_x = player_pos.x - screen_center.x;
+    let to_player_y = player_pos.y - screen_center.y;
+    let player_dist_xy = viper::glb::sqrt_f32(to_player_x * to_player_x + to_player_y * to_player_y);
+
+    let mut nx = screen_normal.x;
+    let mut ny = screen_normal.y;
+    let nlen = viper::glb::sqrt_f32(nx * nx + ny * ny);
+    let mut flipped_from_input = false;
+    if nlen > 1e-4 {
+        nx /= nlen;
+        ny /= nlen;
+    } else if player_dist_xy > 0.1 {
+        nx = to_player_x / player_dist_xy;
+        ny = to_player_y / player_dist_xy;
+    } else {
+        nx = 0.0;
+        ny = 1.0;
+    }
+
+    let side_dot = nx * to_player_x + ny * to_player_y;
+    let player_side_clear = player_dist_xy <= FOCUS_PLAYER_AUTO_FACE_MAX_DIST_M
+        && side_dot.abs() >= FOCUS_PLAYER_SIDE_EPS_M;
+
+    if player_side_clear {
+        // Smart Player-Side Auto-Facing: if the player is standing on the opposite side looking
+        // at the screen (e.g. inside a hotel room while `screen_normal` points out the window),
+        // orient the Focus Camera onto the player's side.
+        if side_dot < 0.0 {
+            nx = -nx;
+            ny = -ny;
+            flipped_from_input = !flipped_from_input;
+        }
+    } else {
+        // Player is edge-on or far (> 12 m): check whether the default side slams immediately into
+        // a wall/window while the opposite side opens into the room.
+        let front_blocked = clearance
+            .front_hit_m
+            .is_some_and(|fh| fh.is_finite() && fh < FOCUS_WALL_BLOCKED_THRESH_M);
+        let back_open = match (clearance.front_hit_m, clearance.back_hit_m) {
+            (_, None) => true,
+            (Some(fh), Some(bh)) => bh.is_finite() && bh >= FOCUS_OPEN_ROOM_MIN_M && bh > fh + 0.30,
+            (None, Some(_)) => false,
+        };
+        if front_blocked && back_open {
+            nx = -nx;
+            ny = -ny;
+            flipped_from_input = !flipped_from_input;
+        } else if !has_canonical_front && side_dot < 0.0 {
+            nx = -nx;
+            ny = -ny;
+            flipped_from_input = !flipped_from_input;
+        }
+    }
+
+    if flip_side {
+        nx = -nx;
+        ny = -ny;
+        flipped_from_input = !flipped_from_input;
+    }
+
+    let chosen_hit = if flipped_from_input {
+        clearance.back_hit_m
+    } else {
+        clearance.front_hit_m
+    };
+    let desired_dist = desired_focus_distance(width_m);
+    let dist = clamp_focus_distance(desired_dist, chosen_hit);
+    let cam_pos = Vec3::new(
+        screen_center.x + nx * dist,
+        screen_center.y + ny * dist,
+        screen_center.z,
+    );
+    (cam_pos, screen_center)
+}
+
+/// Computes the exact level eye-height Focus Camera `(cam_pos, look_target)` without raycast
+/// wall-clearance data (convenience wrapper over [`compute_focus_camera_with_clearance`]).
 pub fn compute_focus_camera(
     screen_center: Vec3,
     screen_normal: Vec3,
@@ -853,40 +1035,15 @@ pub fn compute_focus_camera(
     width_m: f32,
     player_pos: Vec3,
 ) -> (Vec3, Vec3) {
-    let to_player_x = player_pos.x - screen_center.x;
-    let to_player_y = player_pos.y - screen_center.y;
-    let mut nx = screen_normal.x;
-    let mut ny = screen_normal.y;
-    let nlen = viper::glb::sqrt_f32(nx * nx + ny * ny);
-    if nlen > 1e-4 {
-        nx /= nlen;
-        ny /= nlen;
-    } else {
-        let plen = viper::glb::sqrt_f32(to_player_x * to_player_x + to_player_y * to_player_y);
-        if plen > 0.1 {
-            nx = to_player_x / plen;
-            ny = to_player_y / plen;
-        } else {
-            nx = 0.0;
-            ny = 1.0;
-        }
-    }
-    if !has_canonical_front && nx * to_player_x + ny * to_player_y < 0.0 {
-        nx = -nx;
-        ny = -ny;
-    }
-    if flip_side {
-        nx = -nx;
-        ny = -ny;
-    }
-    // Distance sized so a 1.25m 55" TV comfortably fills ~70% of a 46-deg FOV viewport.
-    let dist = (width_m * 1.15).clamp(1.05, 2.35);
-    let cam_pos = Vec3::new(
-        screen_center.x + nx * dist,
-        screen_center.y + ny * dist,
-        screen_center.z,
-    );
-    (cam_pos, screen_center)
+    compute_focus_camera_with_clearance(
+        screen_center,
+        screen_normal,
+        has_canonical_front,
+        flip_side,
+        width_m,
+        player_pos,
+        FocusClearance::default(),
+    )
 }
 
 /// Inputs for scoring a TV candidate (pure & host unit-testable).
@@ -1162,6 +1319,12 @@ pub fn scan_nearby_tvs(
                         .total_cmp(&b.world_center.distance(world_center))
                 })
                 .cloned();
+            let (screen_normal, has_canonical_front) = orient_normal_with_companion(
+                world_center,
+                screen_normal,
+                has_canonical_front,
+                companion.as_ref().map(|c| c.world_center),
+            );
             let has_emissive_companion = companion.is_some()
                 || (width >= height * 1.05
                     && shaders.iter().any(|&sh| {

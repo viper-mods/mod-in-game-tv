@@ -28,6 +28,7 @@ use core::cell::RefCell;
 use viper::camera::Camera;
 use viper::controls;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
+use viper::query::Hits;
 use viper::{Error, Flow, Game, Mod, Result, Vec3};
 use viper_rt::math;
 use viper_rt::pad;
@@ -39,7 +40,8 @@ use channels::BroadcastChannel;
 use gpu_tex::{AspectMode, BlitParams, PipMode, Resolution, TvGpuSurface};
 use media::{MediaKind, MediaLibrary};
 use tv_target::{
-    compute_focus_camera, scan_nearby_tvs, ActiveTvBinding, ShaderTarget, TvCandidate,
+    compute_focus_camera_with_clearance, desired_focus_distance, scan_nearby_tvs, ActiveTvBinding,
+    FocusClearance, SafehouseSpot, ShaderTarget, TvCandidate, FOCUS_WALL_MARGIN_M, POOL_BUILDING,
     SAFEHOUSE_SPOTS,
 };
 use vsrf::{VsrfConsumer, VsrfFrame};
@@ -416,7 +418,7 @@ impl TvState {
     }
 
     fn flip_key_for_model(model_hash: u64) -> String {
-        format!("tv_flip.{model_hash:016x}")
+        format!("tv_flip_v2.{model_hash:016x}")
     }
 
     fn saved_shader_target(g: &Game<'_>, model_hash: u64) -> ShaderTarget {
@@ -574,6 +576,7 @@ impl TvState {
                     b.companion_slot_count()
                 );
             }
+            self.focus_flip_side = Self::saved_flip_side(g, b.candidate.model_hash);
             self.binding = Some(b);
             self.picture_dirty = true;
             true
@@ -718,6 +721,197 @@ impl TvState {
         }
     }
 
+    fn active_focus_candidate(&mut self, g: &Game<'_>) -> Option<TvCandidate> {
+        if let Some(b) = self.binding.as_ref() {
+            Some(b.candidate.clone())
+        } else {
+            if self.candidates.is_empty() {
+                self.refresh_candidates(g);
+            }
+            self.candidates.first().cloned()
+        }
+    }
+
+    fn sync_flip_side_for_active_tv(&mut self, g: &Game<'_>) {
+        let mh = self
+            .binding
+            .as_ref()
+            .map(|b| b.candidate.model_hash)
+            .or_else(|| self.candidates.first().map(|c| c.model_hash))
+            .unwrap_or(0);
+        if mh != 0 {
+            self.focus_flip_side = Self::saved_flip_side(g, mh);
+        }
+    }
+
+    fn probe_side_wall_distance(
+        g: &Game<'_>,
+        screen_center: Vec3,
+        dir: Vec3,
+        half_depth: f32,
+        is_building: bool,
+        max_dist: f32,
+    ) -> Option<f32> {
+        let outside_offset = (half_depth + 0.08).clamp(0.14, 0.32);
+        let initial_offset = if is_building { outside_offset } else { 0.03 };
+        let cast = |start_off: f32| -> Option<f32> {
+            if start_off >= max_dist {
+                return None;
+            }
+            let from = Vec3::new(
+                screen_center.x + dir.x * start_off,
+                screen_center.y + dir.y * start_off,
+                screen_center.z,
+            );
+            let to = Vec3::new(
+                screen_center.x + dir.x * max_dist,
+                screen_center.y + dir.y * max_dist,
+                screen_center.z,
+            );
+            let hit = g.raycast(from, to, Hits::MAP, None).ok()??;
+            let dist = screen_center.distance(hit.position);
+            dist.is_finite().then_some(dist)
+        };
+        let first = cast(initial_offset)?;
+        // If a static interior prop's own baked collision was hit inside its AABB half-depth,
+        // re-probe starting just outside its AABB so we only clamp against real room walls/windows.
+        if !is_building && first <= half_depth + 0.025 {
+            return cast(outside_offset);
+        }
+        Some(first)
+    }
+
+    fn probe_focus_clearance(g: &Game<'_>, cand: &TvCandidate) -> FocusClearance {
+        let nx = cand.screen_normal.x;
+        let ny = cand.screen_normal.y;
+        let nlen = viper::glb::sqrt_f32(nx * nx + ny * ny);
+        if nlen <= 1e-4 {
+            return FocusClearance::default();
+        }
+        let fwd = Vec3::new(nx / nlen, ny / nlen, 0.0);
+        let back = Vec3::new(-fwd.x, -fwd.y, 0.0);
+        let half_depth = cand.depth_m() * 0.5;
+        let is_building = cand.pool_type == POOL_BUILDING;
+        let probe_dist = desired_focus_distance(cand.width_m()) + FOCUS_WALL_MARGIN_M + 0.15;
+        FocusClearance {
+            front_hit_m: Self::probe_side_wall_distance(
+                g,
+                cand.world_center,
+                fwd,
+                half_depth,
+                is_building,
+                probe_dist,
+            ),
+            back_hit_m: Self::probe_side_wall_distance(
+                g,
+                cand.world_center,
+                back,
+                half_depth,
+                is_building,
+                probe_dist,
+            ),
+        }
+    }
+
+    fn apply_focus_camera(&mut self, g: &Game<'_>, blend_ms: u32, reload_saved_flip: bool) {
+        let target_cand = self.active_focus_candidate(g);
+        let (Some(cand), Ok(player)) = (target_cand, g.player()) else {
+            return;
+        };
+        let Ok(ppos) = player.position() else {
+            return;
+        };
+        let flip = if reload_saved_flip && cand.model_hash != 0 {
+            Self::saved_flip_side(g, cand.model_hash)
+        } else {
+            self.focus_flip_side
+        };
+        self.focus_flip_side = flip;
+        let clearance = Self::probe_focus_clearance(g, &cand);
+        let (cam_pos, look_target) = compute_focus_camera_with_clearance(
+            cand.world_center,
+            cand.screen_normal,
+            cand.has_canonical_front,
+            flip,
+            cand.width_m(),
+            ppos,
+            clearance,
+        );
+        if let Some(cam) = self.focus_cam {
+            if cam.exists() {
+                let _ = cam.look_at(cam_pos, look_target);
+                viper::log!(
+                    "in-game-tv: updated focus camera pos=({:.2},{:.2},{:.2}) -> screen_center=({:.2},{:.2},{:.2}) flip={} hits=({:?},{:?}) ({})",
+                    cam_pos.x,
+                    cam_pos.y,
+                    cam_pos.z,
+                    look_target.x,
+                    look_target.y,
+                    look_target.z,
+                    flip,
+                    clearance.front_hit_m,
+                    clearance.back_hit_m,
+                    cand.short_label()
+                );
+                return;
+            }
+            self.focus_cam = None;
+        }
+        let rot = math::look_rotation(cam_pos, look_target);
+        if let Ok(cam) = g.create_camera(cam_pos, rot, 46.0) {
+            let _ = cam.look_at(cam_pos, look_target);
+            let _ = g.render_cameras(&cam, blend_ms);
+            viper::log!(
+                "in-game-tv: focus camera pos=({:.2},{:.2},{:.2}) -> screen_center=({:.2},{:.2},{:.2}) canon={} flip={} hits=({:?},{:?}) ({})",
+                cam_pos.x,
+                cam_pos.y,
+                cam_pos.z,
+                look_target.x,
+                look_target.y,
+                look_target.z,
+                cand.has_canonical_front,
+                flip,
+                clearance.front_hit_m,
+                clearance.back_hit_m,
+                cand.short_label()
+            );
+            self.focus_cam = Some(cam);
+        }
+    }
+
+    fn set_flip_focus_side(&mut self, g: &Game<'_>, flip: bool) {
+        self.focus_flip_side = flip;
+        let mh = self
+            .binding
+            .as_ref()
+            .map(|b| b.candidate.model_hash)
+            .or_else(|| self.candidates.first().map(|c| c.model_hash))
+            .unwrap_or(0);
+        if mh != 0 {
+            Self::save_flip_side(g, mh, flip);
+        }
+        if self.focus_mode {
+            self.apply_focus_camera(g, 200, false);
+        }
+    }
+
+    fn teleport_to_safehouse(&mut self, g: &Game<'_>, spot: &SafehouseSpot) {
+        if let Ok(p) = g.player() {
+            let _ = p.teleport(spot.pos);
+            if let Some(target) = spot.look_at {
+                let to = Vec3::new(target.x - spot.pos.x, target.y - spot.pos.y, 0.0);
+                if to.x * to.x + to.y * to.y > 1e-4 {
+                    let _ = p.set_heading(math::heading_of(to));
+                }
+            }
+        }
+        self.manual_lock = false;
+        if self.cfg.enabled {
+            self.restore_tv();
+            self.last_scan_ms = 0;
+        }
+    }
+
     fn enter_focus(&mut self, g: &Game<'_>) {
         let now = sys::now_ms();
         self.focus_mode = true;
@@ -732,51 +926,8 @@ impl TvState {
         viper::log!("in-game-tv: focus/emulator pass-through ON (Esc or hold L3+R3 0.65s to exit)");
 
         // Position a level, eye-height viewing camera directly in front of the TV's true 3D screen
-        // center on the viewer's side of the panel (never aiming at the floor or pivot!).
-        let target_cand = if let Some(b) = self.binding.as_ref() {
-            Some(b.candidate.clone())
-        } else {
-            if self.candidates.is_empty() {
-                self.refresh_candidates(g);
-            }
-            self.candidates.first().cloned()
-        };
-        if let (Some(cand), Ok(player)) = (target_cand, g.player()) {
-            if let Ok(ppos) = player.position() {
-                let flip = if cand.model_hash != 0 {
-                    Self::saved_flip_side(g, cand.model_hash)
-                } else {
-                    self.focus_flip_side
-                };
-                self.focus_flip_side = flip;
-                let (cam_pos, look_target) = compute_focus_camera(
-                    cand.world_center,
-                    cand.screen_normal,
-                    cand.has_canonical_front,
-                    flip,
-                    cand.width_m(),
-                    ppos,
-                );
-                let rot = math::look_rotation(cam_pos, look_target);
-                if let Ok(cam) = g.create_camera(cam_pos, rot, 46.0) {
-                    let _ = cam.look_at(cam_pos, look_target);
-                    let _ = g.render_cameras(&cam, 380);
-                    viper::log!(
-                        "in-game-tv: focus camera pos=({:.2},{:.2},{:.2}) -> screen_center=({:.2},{:.2},{:.2}) canon={} flip={} ({})",
-                        cam_pos.x,
-                        cam_pos.y,
-                        cam_pos.z,
-                        look_target.x,
-                        look_target.y,
-                        look_target.z,
-                        cand.has_canonical_front,
-                        flip,
-                        cand.short_label()
-                    );
-                    self.focus_cam = Some(cam);
-                }
-            }
-        }
+        // center, auto-oriented to the player's side and clamped safely inside room walls/windows.
+        self.apply_focus_camera(g, 380, true);
     }
 
     fn exit_focus(&mut self, g: &Game<'_>) {
@@ -1125,17 +1276,22 @@ fn register(m: &mut Mod) {
     });
 
     let st = Rc::clone(&state);
+    m.unbound_action("flip_focus_side", move |g| {
+        let mut s = st.borrow_mut();
+        let next = !s.focus_flip_side;
+        s.set_flip_focus_side(g, next);
+        let msg = if next {
+            "TV Focus Side: Flipped (Opposite Side)"
+        } else {
+            "TV Focus Side: Auto (Front Screen)"
+        };
+        g.notify(msg)
+    });
+
+    let st = Rc::clone(&state);
     m.unbound_action("teleport_jason_tv", move |g| {
         let spot = &SAFEHOUSE_SPOTS[0];
-        if let Ok(p) = g.player() {
-            let _ = p.teleport(spot.pos);
-        }
-        let mut s = st.borrow_mut();
-        s.manual_lock = false;
-        if s.cfg.enabled {
-            s.restore_tv();
-            s.last_scan_ms = 0;
-        }
+        st.borrow_mut().teleport_to_safehouse(g, spot);
         g.notify("Teleported to Jason's House TV")
     });
 
@@ -1440,16 +1596,7 @@ impl MenuHandler for TvMenu {
                             s.refresh_candidates(g);
                         }
                         (PAGE_TARGET, 3) => {
-                            s.focus_flip_side = on;
-                            let mh = s
-                                .binding
-                                .as_ref()
-                                .map(|b| b.candidate.model_hash)
-                                .or_else(|| s.candidates.first().map(|c| c.model_hash))
-                                .unwrap_or(0);
-                            if mh != 0 {
-                                TvState::save_flip_side(g, mh, on);
-                            }
+                            s.set_flip_focus_side(g, on);
                         }
                         (PAGE_PICTURE, 4) => {
                             s.cfg.crt_scanlines = on;
@@ -1520,7 +1667,11 @@ impl MenuHandler for TvMenu {
                     menu.push(self.media_page());
                 }
                 (PAGE_MAIN, 7) => {
-                    self.0.borrow_mut().refresh_candidates(g);
+                    {
+                        let mut s = self.0.borrow_mut();
+                        s.refresh_candidates(g);
+                        s.sync_flip_side_for_active_tv(g);
+                    }
                     menu.push(self.target_page());
                 }
                 (PAGE_MAIN, 8) => {
@@ -1693,17 +1844,7 @@ impl MenuHandler for TvMenu {
                     let tp_end = tp_start + SAFEHOUSE_SPOTS.len();
                     if r < tp_end {
                         let spot = &SAFEHOUSE_SPOTS[r - tp_start];
-                        if let Ok(p) = g.player() {
-                            let _ = p.teleport(spot.pos);
-                        }
-                        {
-                            let mut s = self.0.borrow_mut();
-                            s.manual_lock = false;
-                            if s.cfg.enabled {
-                                s.restore_tv();
-                                s.last_scan_ms = 0;
-                            }
-                        }
+                        self.0.borrow_mut().teleport_to_safehouse(g, spot);
                         let _ = g.notify(&format!("Teleported to {}", spot.name));
                     } else {
                         let c_idx = r - tp_end;
@@ -1801,8 +1942,10 @@ mod tests {
     use gpu_tex::{blit_frame_rgba, compute_aspect_rects};
     use media::{classify_media_filename, decode_image_rgba8, downsample_if_needed, DecodedImage};
     use tv_target::{
-        compute_focus_camera, score_tv_candidate, TvScoreInput, MODEL_JASON_LIVING_ROOM_TV,
-        POOL_OBJECT,
+        clamp_focus_distance, compute_focus_camera, compute_focus_camera_with_clearance,
+        compute_world_bounds_and_normal, desired_focus_distance, orient_normal_with_companion,
+        score_tv_candidate, FocusClearance, TvScoreInput, JASON_TV_WORLD_CENTER,
+        MODEL_JASON_LIVING_ROOM_TV, POOL_OBJECT,
     };
     use vsrf::{parse_vsrf_header, poll_vsrf_region, VSRF_MAGIC, VSRF_VERSION};
 
@@ -2016,35 +2159,194 @@ mod tests {
     }
 
     #[test]
-    fn focus_camera_frames_screen_center_level_on_viewer_side() {
-        let screen_center = Vec3::new(-2351.61, -5527.26, 6.62);
-        // Jason's 55" TV canonical front normal is +X (`basis[1]`); even if player stands behind
-        // the TV on the -X side, canonical front MUST place the camera on the +X front screen side!
-        let screen_normal = Vec3::new(1.0, 0.0, 0.0);
-        let behind_tv_player = Vec3::new(-2353.30, -5527.26, 7.02);
+    fn rage_tv_front_normal_uses_negative_forward_and_companion_glass_offset() {
+        // RAGE / 3ds Max TV prop: wide along local X (1.25 m), thin along local Y (0.19 m).
+        // When entity +Forward (basis[1]) points -X (into rear wall / VESA mount), the canonical
+        // front screen normal MUST be -basis[1] = +X (into the room)!
+        let pos = JASON_TV_WORLD_CENTER;
+        let basis = [
+            Vec3::new(0.0, 1.0, 0.0),  // Right (+Y)
+            Vec3::new(-1.0, 0.0, 0.0), // Forward (-X, rear VESA / wall side)
+            Vec3::new(0.0, 0.0, 1.0),  // Up (+Z)
+        ];
+        let lmin = [-0.625, -0.095, -0.385];
+        let lmax = [0.625, 0.095, 0.385];
+        let (center, wex, normal, canon) = compute_world_bounds_and_normal(pos, basis, lmin, lmax);
+        assert!(canon);
+        assert!((center.x - pos.x).abs() < 1e-4 && (center.z - pos.z).abs() < 1e-4);
+        assert!((wex[0] - 0.19).abs() < 1e-3 && (wex[1] - 1.25).abs() < 1e-3);
+        assert!(
+            normal.x > 0.99 && normal.y.abs() < 1e-4 && normal.z == 0.0,
+            "canonical RAGE TV front normal must face -basis[1] (+X), got {normal:?}"
+        );
 
-        let (cam_pos, look_target) =
-            compute_focus_camera(screen_center, screen_normal, true, false, 1.25, behind_tv_player);
+        // Thin-along-X prop (`lx < ly`) uses basis[0] with `has_canonical_front = false`.
+        let (_, _, x_norm, x_canon) = compute_world_bounds_and_normal(
+            pos,
+            [
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+            ],
+            [-0.08, -0.60, -0.35],
+            [0.08, 0.60, 0.35],
+        );
+        assert!(!x_canon);
+        assert!(x_norm.x > 0.99);
 
-        // Camera must be level with exact screen center Z (pitch == 0, never pointing at floor).
-        assert!((cam_pos.z - screen_center.z).abs() < 1e-5);
-        assert_eq!(look_target, screen_center);
-        // Camera sits on the +X FRONT side of Jason's TV (~1.44m in front of screen, NOT behind VESA!).
-        assert!(cam_pos.x > screen_center.x + 1.0 && cam_pos.x < screen_center.x + 2.0);
-        assert!((cam_pos.y - screen_center.y).abs() < 1e-4);
+        // Co-located T10 emissive screen glass sitting 4 cm in front of TV center refines sign.
+        let comp_front = Vec3::new(pos.x + 0.04, pos.y, pos.z);
+        let (refined, refined_canon) =
+            orient_normal_with_companion(pos, Vec3::new(-1.0, 0.0, 0.0), false, Some(comp_front));
+        assert!(refined_canon);
+        assert!(refined.x > 0.99, "emissive screen companion must orient normal toward glass");
+    }
 
+    #[test]
+    fn focus_camera_auto_faces_player_side_in_hotel_room_never_outside_window() {
+        // Hotel TV backed right against an exterior North (+Y) window.
+        // Even if the prop's raw `screen_normal` points +Y (OUT the exterior window!), a player
+        // standing inside the hotel room on the -Y side within 12 m MUST get a Focus Camera inside
+        // the room facing the front screen!
+        let tv_center = Vec3::new(2001.47, 1590.50, 25.55);
+        let window_pointing_normal = Vec3::new(0.0, 1.0, 0.0); // points OUTSIDE window!
+        let player_in_hotel_room = Vec3::new(2001.47, 1588.60, 25.72); // 1.9 m inside room (-Y)
+
+        let (cam_pos, look_target) = compute_focus_camera(
+            tv_center,
+            window_pointing_normal,
+            true,
+            false,
+            1.25,
+            player_in_hotel_room,
+        );
+
+        assert_eq!(look_target, tv_center);
+        assert!((cam_pos.z - tv_center.z).abs() < 1e-5, "camera must stay level at screen_center.z");
+        // Camera MUST be on the -Y (room) side, NEVER > tv_center.y (outside the window)!
+        assert!(
+            cam_pos.y < tv_center.y - 0.9 && cam_pos.y > tv_center.y - 1.8,
+            "hotel focus camera must stay inside the room on -Y side: cam={cam_pos:?}"
+        );
         let rot = math::look_rotation(cam_pos, look_target);
-        assert!(rot.pitch.abs() < 1e-4, "focus pitch should be level: {}", rot.pitch);
+        assert!(rot.pitch.abs() < 1e-4, "focus pitch must be level: {}", rot.pitch);
+    }
 
-        // Explicit `flip_side = true` overrides to the opposite side (-X).
-        let (flipped_pos, _) =
-            compute_focus_camera(screen_center, screen_normal, true, true, 1.25, behind_tv_player);
-        assert!(flipped_pos.x < screen_center.x - 1.0);
+    #[test]
+    fn focus_camera_small_room_wall_clearance_and_open_room_tiebreaker() {
+        let tv_center = Vec3::new(10.0, 20.0, 5.0);
+        // Desired distance is compact (0.95..1.75 m) for small motel/hotel rooms.
+        assert!((desired_focus_distance(1.25) - 1.225).abs() < 1e-3);
+        assert_eq!(desired_focus_distance(0.70), 0.95);
+        assert_eq!(desired_focus_distance(2.50), 1.75);
 
-        // Non-canonical prop (`has_canonical_front = false`) orients toward the player's side (-X).
-        let (viewer_pos, _) =
-            compute_focus_camera(screen_center, screen_normal, false, false, 1.25, behind_tv_player);
-        assert!(viewer_pos.x < screen_center.x - 1.0);
+        // Tight motel room: opposite wall is only 1.10 m in front of the TV -> pull camera in by
+        // wall margin (0.28 m) to 0.82 m so it NEVER clips through the opposite wall/window!
+        let clamped = clamp_focus_distance(desired_focus_distance(1.25), Some(1.10));
+        assert!((clamped - 0.82).abs() < 1e-4, "expected 0.82 m safe room dist, got {clamped}");
+
+        let player_in_room = Vec3::new(10.0, 18.8, 5.2);
+        let (cam_pos, _) = compute_focus_camera_with_clearance(
+            tv_center,
+            Vec3::new(0.0, 1.0, 0.0), // points out back window
+            true,
+            false,
+            1.25,
+            player_in_room,
+            FocusClearance {
+                front_hit_m: Some(0.18), // exterior window right behind TV
+                back_hit_m: Some(1.10),  // opposite room wall 1.10 m into the room
+            },
+        );
+        // Auto-faced to room side (-Y) AND pulled inside opposite room wall (1.10 - 0.28 = 0.82 m).
+        assert!((cam_pos.y - (tv_center.y - 0.82)).abs() < 1e-3, "cam={cam_pos:?}");
+
+        // Edge-on / far (> 12 m) player: open-room tiebreaker rejects window-blocked side (0.22 m)
+        // in favor of the open room side (None = clear!).
+        let far_player = Vec3::new(26.0, 20.0, 5.2);
+        let (open_cam, _) = compute_focus_camera_with_clearance(
+            tv_center,
+            Vec3::new(0.0, 1.0, 0.0),
+            true,
+            false,
+            1.25,
+            far_player,
+            FocusClearance {
+                front_hit_m: Some(0.22), // blocked by window/wall
+                back_hit_m: None,        // open room
+            },
+        );
+        assert!(open_cam.y < tv_center.y - 0.9, "must pick open room over 0.22m window wall");
+    }
+
+    #[test]
+    fn focus_camera_flip_side_override_always_inverts_cleanly() {
+        let tv_center = Vec3::new(2001.47, 1590.50, 25.55);
+        let player_in_room = Vec3::new(2001.47, 1588.60, 25.72);
+        // Test BOTH when raw normal matches player AND when raw normal opposes player:
+        // toggling `flip_side` false -> true MUST ALWAYS flip the camera 180 degrees (+1 <-> -1)!
+        for raw_normal in [Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, 1.0, 0.0)] {
+            let (auto_pos, _) = compute_focus_camera(
+                tv_center,
+                raw_normal,
+                true,
+                false,
+                1.25,
+                player_in_room,
+            );
+            let (flipped_pos, _) = compute_focus_camera(
+                tv_center,
+                raw_normal,
+                true,
+                true,
+                1.25,
+                player_in_room,
+            );
+            assert!(auto_pos.y < tv_center.y - 0.9, "default must face room side");
+            assert!(
+                flipped_pos.y > tv_center.y + 0.9,
+                "flip_side=true must cleanly invert to opposite side"
+            );
+            assert!(
+                ((auto_pos.y - tv_center.y) + (flipped_pos.y - tv_center.y)).abs() < 1e-4,
+                "flipped camera must be exact mirror across TV screen plane"
+            );
+        }
+    }
+
+    #[test]
+    fn jason_living_room_teleport_drops_on_front_side_and_frames_screen() {
+        let spot = &SAFEHOUSE_SPOTS[0];
+        assert_eq!(spot.id, "jason_house_tv");
+        let tv = spot.look_at.expect("Jason's Living Room TV spot must specify look_at target");
+        assert_eq!(tv, JASON_TV_WORLD_CENTER);
+
+        // Teleport lands on the +X front screen side of Jason's TV (1.76 m in front, never behind!).
+        assert!(spot.pos.x > tv.x + 1.0 && spot.pos.x < tv.x + 2.5);
+        assert!((spot.pos.y - tv.y).abs() < 1e-4);
+
+        // Heading turns player West (-X) straight toward Jason's TV screen.
+        let to_tv = Vec3::new(tv.x - spot.pos.x, tv.y - spot.pos.y, 0.0);
+        let heading = math::heading_of(to_tv);
+        assert!(
+            (heading - core::f32::consts::FRAC_PI_2).abs() < 1e-4,
+            "player heading should face -X toward TV: {heading}"
+        );
+
+        // Entering Focus Mode right after teleporting frames the +X front screen level (pitch == 0).
+        let (cam_pos, look_target) = compute_focus_camera(
+            tv,
+            Vec3::new(1.0, 0.0, 0.0),
+            true,
+            false,
+            1.25,
+            spot.pos,
+        );
+        assert_eq!(look_target, tv);
+        assert!((cam_pos.z - tv.z).abs() < 1e-5);
+        assert!(cam_pos.x > tv.x + 0.9 && cam_pos.x < tv.x + 1.6);
+        let rot = math::look_rotation(cam_pos, look_target);
+        assert!(rot.pitch.abs() < 1e-4);
     }
 
     #[test]
