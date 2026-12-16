@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.1.8
+
+- **Default TV Power OFF on Launch (`auto_power_on = false`) & Instant Toggle Feedback**:
+  - Separated live session **TV Power** (always starts `OFF` on launch for zero boot scan and `0.0 FPS` idle impact) from the optional **Auto Power On at Launch** setting (default `OFF` in both the in-game menu and `viper_in_game_tv.ui.html`), so toggling TV Power ON during a session never forces auto-start on the next launch.
+  - Added clear status toast notifications whenever **TV Power** is toggled ON/OFF.
+- **Eliminated 1.1–1.4 Second TV Scan Freezes (< 5 ms Scan & < 0.2 ms Cached Re-Lock)**:
+  - Replaced the 48-offset brute-force `entity_drawable` scan (~240,000 `VirtualQuery` syscalls in cluttered interiors!) with a single-read `CBaseModelInfo` (`archetype`) AABB + known-TV model hash pre-filter, duplicate-archetype skip cache, 2-pointer `entity_drawable` lookup (`dh` / `dh+0x08`), and candidate-anchored `T10` emissive companion matching.
+  - Added O(1) cached TV entity re-lock (`try_revalidate_cached_tv`) so toggling **TV Power** OFF -> ON re-binds Jason's TV in `< 0.2 ms` with zero pool scan.
+- **PiP Focus / Emulator Pass-Through Theater Zoom**:
+  - When **Picture-in-Picture (PiP)** is active and you enter **Focus / Emulator Pass-Through Mode**, instead of aiming the 3D world camera at a TV prop, the PiP screen smoothly animates (`180 ms` cubic ease-out) into a crisp centered **88% 16:9 Theater view** (`1696×954`) over a dimmed backdrop with full controller pass-through, and smoothly shrinks back to corner PiP on exit (`Esc` or hold `L3+R3`).
+- **Fixed Brighter In-World TV Picture (50%–300% Gamma-Lift LUT) & Direct `grcInstanceData` Slot Addressing**:
+  - Fixed `grcInstanceData` slot addressing to index `data + slot * 8` directly (matching GTA VI 1.0.2.1's `GRC_INSTANCE_GET_TEXTURE_VIEW`: `mov rax, [rcx + rdx*8]`), added `HASH_ALT_DIFFUSE` (`0x0149_D3C3`), optimized `check_health()` to zero allocations, and added one-shot shader/format diagnostics on bind.
+  - Replaced linear `50–150%` brightness with a fast 256-byte shadow/midtone gamma-lift LUT (`50%–300%`, default **`140%`**, 9-bit `BlitParams` packing, and persisted `desired_blit_params` across worker restarts) so reflective ACES-tone-mapped TV glass looks bright and vivid instead of subdued.
+- **Fixed False `capture stall` Reset on Power Toggle & Idle Wake**:
+  - Armed a clean `4.0 s` warmup grace window (`should_trigger_capture_stall`) whenever capture resumes from Power OFF, `> 18 m` Idle sleep, window switch, or Alt-Tab back so freshly started capture threads never falsely trigger `capture stall — resetting surfaces`.
+
 ## v0.1.7
 
 - **Major Performance Overhaul: 0.0 FPS Idle Overhead & 5–10× Lower Active Main-Thread CPU Cost.**

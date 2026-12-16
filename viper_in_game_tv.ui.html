@@ -188,14 +188,14 @@
           <option value="60">60 seconds</option>
         </select>
       </label>
-      <label>Brightness (<span id="brightnessVal">100%</span>)
-        <input id="brightness" type="range" min="50" max="150" step="5" value="100">
+      <label>Brightness &amp; Shadow Lift (<span id="brightnessVal">140%</span>)
+        <input id="brightness" type="range" min="50" max="300" step="10" value="140">
       </label>
     </div>
     <div style="margin-top:8px; display:flex; flex-wrap:wrap; gap:14px;">
       <label class="switch"><input id="crt_scanlines" type="checkbox"> Retro CRT Scanlines</label>
-      <label class="switch"><input id="auto_lock" type="checkbox"> Auto-Lock Nearest TV on Start</label>
-      <label class="switch"><input id="enabled" type="checkbox"> Power TV On at Launch</label>
+      <label class="switch"><input id="auto_lock" type="checkbox"> Auto-Lock Nearest TV</label>
+      <label class="switch"><input id="auto_power_on" type="checkbox"> Auto Power On at Launch (default Off)</label>
     </div>
   </div>
 
@@ -230,12 +230,12 @@
     $('aspect').value = m.aspect || 'fit';
     $('pip').value = m.pip || 'off';
     $('slideshow_secs').value = String(m.slideshow_secs ?? 10);
-    const br = Number(m.brightness ?? 100);
-    $('brightness').value = String(Math.max(50, Math.min(150, isNaN(br) ? 100 : br)));
+    const br = Number(m.brightness ?? 140);
+    $('brightness').value = String(Math.max(50, Math.min(300, isNaN(br) ? 140 : br)));
     $('brightnessVal').textContent = $('brightness').value + '%';
     $('crt_scanlines').checked = m.crt_scanlines === true || m.crt_scanlines === 'true';
     $('auto_lock').checked = m.auto_lock !== false && m.auto_lock !== 'false';
-    $('enabled').checked = m.enabled === true || m.enabled === 'true';
+    $('auto_power_on').checked = m.auto_power_on === true || m.auto_power_on === 'true';
     syncChips();
   }
 
@@ -254,7 +254,7 @@
   async function save() {
     const next = Object.assign({}, loaded);
     next.mod = Object.assign({}, loaded.mod || {}, {
-      enabled: $('enabled').checked,
+      auto_power_on: $('auto_power_on').checked,
       source: $('source').value,
       channel: $('channel').value,
       window_filter: $('window_filter').value.trim(),
