@@ -311,15 +311,17 @@ pub const SCREEN_ONLY_VAR_HASHES: &[u32] = &[
     0x4546_57CF,             // TvTex
 ];
 
-/// Pure helper that selects which shader indices on a prop should be bound for `target`.
-///
-/// - `ShaderTarget::AutoScreen`: selects ONLY shaders flagged as dedicated screen/emissive/glass
-///   materials (`screen_flags[i] == true`). If none are flagged and `has_companion` is true, returns
-///   empty so only the dedicated `T10` emissive screen companion is bound (keeping the TV casing
-///   untouched). Only falls back to all shaders on simple props with no screen flags and no companion.
-/// - `ShaderTarget::Single(i)`: selects only index `i` (if in bounds).
-/// - `ShaderTarget::All`: selects every shader index.
-pub fn select_shader_indices(
+/// Verified live screen-display shader index (`"Shader #2 of 7"`) on Jason's 55" living-room TV
+/// (`0x5e8929157760868e`). `sh[2]` is the actual front display panel (`sh[5]` is the dark
+/// reflective outer glass coat, while `sh[0,1,3,4,6]` are plastic bezel/casing/stand).
+pub const JASON_TV_SCREEN_SHADER_IDX: usize = 2;
+
+/// Pure helper that selects which shader indices on a prop should be bound for `target`,
+/// accounting for verified model-specific screen shader indices (e.g. `Shader #2 of 7` on
+/// `Jason TV #868e` `0x5e8929157760868e`) so the display lights up immediately on first lock
+/// with zero manual shader cycling!
+pub fn select_shader_indices_for_model(
+    model_hash: u64,
     target: ShaderTarget,
     screen_flags: &[bool],
     has_companion: bool,
@@ -335,6 +337,9 @@ pub fn select_shader_indices(
         }
         ShaderTarget::All => (0..n).collect(),
         ShaderTarget::AutoScreen => {
+            if model_hash == MODEL_JASON_LIVING_ROOM_TV && n > JASON_TV_SCREEN_SHADER_IDX {
+                return alloc::vec![JASON_TV_SCREEN_SHADER_IDX];
+            }
             let screen_only: Vec<usize> = screen_flags
                 .iter()
                 .enumerate()
@@ -349,6 +354,15 @@ pub fn select_shader_indices(
             }
         }
     }
+}
+
+/// Pure helper that selects which shader indices on a generic prop should be bound for `target`.
+pub fn select_shader_indices(
+    target: ShaderTarget,
+    screen_flags: &[bool],
+    has_companion: bool,
+) -> Vec<usize> {
+    select_shader_indices_for_model(0, target, screen_flags, has_companion)
 }
 
 fn shader_is_screen_material(sh: usize) -> bool {
@@ -805,7 +819,7 @@ fn bind_entity_shaders(
         .iter()
         .map(|&sh| shader_is_screen_material(sh))
         .collect();
-    let chosen = select_shader_indices(target, &screen_flags, has_companion);
+    let chosen = select_shader_indices_for_model(model_hash, target, &screen_flags, has_companion);
     for si in chosen {
         let sh = shaders[si];
         if !plausible(sh) || !is_readable(sh, 0x40) {

@@ -332,10 +332,12 @@ pub enum ActiveCadence {
     Active { target_fps: u32 },
 }
 
-/// Player within `6 m` (or in Focus Mode / PiP) gets full configured FPS; `6..=18 m` throttles
-/// to 15 FPS; beyond `18 m` (with PiP off) drops to strict zero-cost idle!
-pub const TV_ACTIVE_CLOSE_DIST_M: f32 = 6.0;
+/// Player within `8 m` (or in Focus Mode / PiP) gets full configured FPS (up to 60 FPS);
+/// `8..=18 m` throttles to 15 FPS; beyond `18 m` (with PiP off) drops to strict zero-cost idle!
+pub const TV_ACTIVE_CLOSE_DIST_M: f32 = 8.0;
 pub const TV_ACTIVE_MAX_DIST_M: f32 = 18.0;
+/// Periodic capture throughput telemetry interval (ms) while actively capturing.
+const CAPTURE_PERF_LOG_INTERVAL_MS: u64 = 10_000;
 /// Minimum cooldown & player movement required before repeating an ambient empty-room TV scan.
 pub const AMBIENT_SCAN_INTERVAL_MS: u64 = 3500;
 pub const AMBIENT_SCAN_MOVE_DIST_M: f32 = 4.0;
@@ -514,7 +516,7 @@ impl Default for TvConfig {
             window_filter: String::new(),
             stream_url: String::new(),
             resolution: Resolution::R540p,
-            fps: 30,
+            fps: 60,
             aspect: AspectMode::Fit,
             pip: PipMode::Off,
             slideshow_secs: 10,
@@ -622,6 +624,7 @@ struct TvState {
     last_capture_seq: u64,
     last_capture_rx_ms: u64,
     last_capture_kick_ms: u64,
+    last_perf_log_ms: u64,
     capture_resumed_ms: u64,
     capture_was_active: bool,
     capture_disconnected_since_ms: Option<u64>,
@@ -680,6 +683,7 @@ impl TvState {
             last_capture_seq: 0,
             last_capture_rx_ms: 0,
             last_capture_kick_ms: 0,
+            last_perf_log_ms: 0,
             capture_resumed_ms: 0,
             capture_was_active: false,
             capture_disconnected_since_ms: None,
@@ -1785,10 +1789,45 @@ impl TvState {
             let _ = self.surface.sync_pip(g, self.cfg.pip, true, pip_zoom);
         }
 
-        // Frame pacing (distance-adaptive: 30 FPS close/Focus/PiP, 15 FPS at 6-18 m, 0 FPS > 18 m).
-        let frame_interval_ms = (1000 / target_fps.clamp(5, 60)) as u64;
-        if !self.picture_dirty && now.saturating_sub(self.last_frame_ms) < frame_interval_ms {
+        // Frame pacing:
+        // - For `Capture` and `Vsrf`, the off-thread producer ALREADY paces frames to `target_fps`,
+        //   so poll & upload on EVERY render tick (~2 ns atomic check!) — eliminates the 16ms vs
+        //   33ms beat-frequency throttling that dropped 30 FPS to ~20 FPS slow-motion!
+        // - For procedural `Channel` / `Media`, pace to `target_fps` with 2 ms jitter tolerance.
+        let frame_interval_ms = (1000 / target_fps.clamp(5, 60)).saturating_sub(2) as u64;
+        if matches!(self.cfg.source, TvSource::Channel | TvSource::Media)
+            && !self.picture_dirty
+            && now.saturating_sub(self.last_frame_ms) < frame_interval_ms
+        {
             return;
+        }
+
+        // Periodic lightweight capture throughput diagnostics (once every 10 s while capturing).
+        if is_capture_source {
+            if self.last_perf_log_ms == 0 {
+                self.last_perf_log_ms = now;
+            } else {
+                let dt_ms = now.saturating_sub(self.last_perf_log_ms);
+                if dt_ms >= CAPTURE_PERF_LOG_INTERVAL_MS {
+                    self.last_perf_log_ms = now;
+                    let ps = self.capturer.take_perf_sample();
+                    if ps.frames > 0 {
+                        let fps_real = (ps.frames as f32 * 1000.0) / (dt_ms as f32);
+                        let avg_cap = (ps.cap_ms_sum as f32) / (ps.frames as f32);
+                        let avg_conv = (ps.conv_ms_sum as f32) / (ps.frames as f32);
+                        viper::log!(
+                            "in-game-tv: capture perf {:.1} fps (target={}, cap={:.1}ms, conv={:.1}ms, method={}, {}x{})",
+                            fps_real,
+                            target_fps,
+                            avg_cap,
+                            avg_conv,
+                            ps.method.name(),
+                            want_w,
+                            want_h
+                        );
+                    }
+                }
+            }
         }
 
         let surf_gen = self.surface.generation();
@@ -3997,5 +4036,159 @@ mod tests {
         assert_eq!(ease_out_cubic(0.0), 0.0);
         assert_eq!(ease_out_cubic(1.0), 1.0);
         assert!(ease_out_cubic(0.5) > 0.8);
+    }
+
+    #[test]
+    fn jason_tv_auto_screen_binds_shader_2_of_7_automatically() {
+        use tv_target::{select_shader_indices_for_model, JASON_TV_SCREEN_SHADER_IDX};
+
+        // Jason's 7-shader living-room TV (`0x5e8929157760868e`): `Shader #2 of 7` (0-based index 2)
+        // is the real front display panel, whereas `sh[5]` is the dark reflective outer glass!
+        // `AutoScreen` MUST select `[2]` automatically on first lock — zero manual shader cycling!
+        assert_eq!(JASON_TV_SCREEN_SHADER_IDX, 2);
+        assert_eq!(ShaderTarget::Single(2).label(7), "Shader #2 of 7");
+
+        let jason_flags = [false, false, false, false, false, true, false];
+        assert_eq!(
+            select_shader_indices_for_model(
+                MODEL_JASON_LIVING_ROOM_TV,
+                ShaderTarget::AutoScreen,
+                &jason_flags,
+                false
+            ),
+            vec![2]
+        );
+        assert_eq!(
+            select_shader_indices_for_model(
+                MODEL_JASON_LIVING_ROOM_TV,
+                ShaderTarget::AutoScreen,
+                &jason_flags,
+                true
+            ),
+            vec![2]
+        );
+        // Manual overrides (`Single` / `All`) still work identically on Jason's TV.
+        assert_eq!(
+            select_shader_indices_for_model(
+                MODEL_JASON_LIVING_ROOM_TV,
+                ShaderTarget::Single(5),
+                &jason_flags,
+                false
+            ),
+            vec![5]
+        );
+        assert_eq!(
+            select_shader_indices_for_model(
+                MODEL_JASON_LIVING_ROOM_TV,
+                ShaderTarget::All,
+                &jason_flags,
+                false
+            ),
+            vec![0, 1, 2, 3, 4, 5, 6]
+        );
+        // Other TV models continue to use their detected screen-material flags.
+        assert_eq!(
+            select_shader_indices_for_model(
+                0xDEAD_BEEF,
+                ShaderTarget::AutoScreen,
+                &jason_flags,
+                false
+            ),
+            vec![5]
+        );
+    }
+
+    #[test]
+    fn deadline_pacing_eliminates_sleep_stacking_at_60fps_and_30fps() {
+        use capture::compute_deadline_sleep_ms;
+
+        // 60 FPS -> 16 ms budget. Fast 3 ms capture sleeps ONLY 13 ms (NOT 16+4 ms!) and advances
+        // deadline cleanly to `1016 + 16 = 1032`.
+        let (sleep_fast, next_dl) = compute_deadline_sleep_ms(1003, 1016, 60);
+        assert_eq!(sleep_fast, 13);
+        assert_eq!(next_dl, 1032);
+
+        // Slow 22 ms PrintWindow frame (finished at 1022 > deadline 1016): MUST sleep 0 ms!
+        // Never stacks an extra 4..16 ms sleep on top of an already-slow capture!
+        let (sleep_over, next_dl_over) = compute_deadline_sleep_ms(1022, 1016, 60);
+        assert_eq!(sleep_over, 0);
+        assert_eq!(next_dl_over, 1038);
+
+        // 30 FPS -> 33 ms budget. 10 ms capture sleeps 23 ms; 40 ms capture sleeps 0 ms.
+        let (sleep30, dl30) = compute_deadline_sleep_ms(2010, 2033, 30);
+        assert_eq!(sleep30, 23);
+        assert_eq!(dl30, 2066);
+        let (sleep30_over, dl30_over) = compute_deadline_sleep_ms(2040, 2033, 30);
+        assert_eq!(sleep30_over, 0);
+        assert_eq!(dl30_over, 2073);
+
+        // Uninitialized deadline (0) sleeps 0 ms and arms one budget ahead.
+        assert_eq!(compute_deadline_sleep_ms(5000, 0, 60), (0, 5016));
+    }
+
+    #[test]
+    fn fast_u32_bgra_to_rgba_conversion_matches_general_blit_parity() {
+        // 4x2 BGRA frame with varied pixels: verify 1:1 fast u32 BGRA->RGBA path matches exact
+        // channel swizzle, brightness LUT, and CRT scanline darkening!
+        let src: Vec<u8> = vec![
+            10, 80, 220, 0,   40, 120, 180, 128,  0, 0, 0, 255,       255, 255, 255, 255,
+            30, 90, 200, 255, 60, 140, 160, 255,  15, 45, 90, 255,    200, 100, 50, 255,
+        ];
+
+        // 1. Identity 100%, no CRT: exact B<->R swap & alpha forced to 255.
+        let mut dst_id = vec![0u8; 4 * 2 * 4];
+        blit_frame_rgba(
+            &src,
+            4,
+            2,
+            16,
+            &mut dst_id,
+            4,
+            2,
+            16,
+            BlitParams {
+                aspect: AspectMode::Stretch,
+                brightness_pct: 100,
+                crt_scanlines: false,
+                src_bgra: true,
+            },
+        );
+        assert_eq!(&dst_id[0..4], &[220, 80, 10, 255]);
+        assert_eq!(&dst_id[4..8], &[180, 120, 40, 255]);
+        assert_eq!(&dst_id[8..12], &[0, 0, 0, 255]);
+        assert_eq!(&dst_id[12..16], &[255, 255, 255, 255]);
+        assert_eq!(&dst_id[28..32], &[50, 100, 200, 255]);
+
+        // 2. 140% LUT + CRT scanlines on 1:1 BGRA fast path matches `build_brightness_lut(140)`!
+        let lut = gpu_tex::build_brightness_lut(140);
+        let mut dst_lut = vec![0u8; 4 * 2 * 4];
+        blit_frame_rgba(
+            &src,
+            4,
+            2,
+            16,
+            &mut dst_lut,
+            4,
+            2,
+            16,
+            BlitParams {
+                aspect: AspectMode::Stretch,
+                brightness_pct: 140,
+                crt_scanlines: true,
+                src_bgra: true,
+            },
+        );
+        // Even row y=0 uses `lut` directly.
+        assert_eq!(&dst_lut[0..4], &[lut[220], lut[80], lut[10], 255]);
+        // Odd row y=1 applies CRT scanline darkening `(* 198) >> 8`.
+        assert_eq!(
+            &dst_lut[16..20],
+            &[
+                ((lut[200] as u32 * 198) >> 8) as u8,
+                ((lut[90] as u32 * 198) >> 8) as u8,
+                ((lut[30] as u32 * 198) >> 8) as u8,
+                255
+            ]
+        );
     }
 }
