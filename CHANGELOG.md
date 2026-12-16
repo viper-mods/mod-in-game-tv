@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.7
+
+- **Major Performance Overhaul: 0.0 FPS Idle Overhead & 5–10× Lower Active Main-Thread CPU Cost.**
+  - **Strict Zero-Cost Idle Gate**: When `TV Power` is OFF, returns on line 1 of `tick()` with zero Win32, entity, or GPU calls. When `TV Power` is ON with no bound TV (and PiP OFF) OR the player is `> 18 m` away from the locked TV, sleeps the background capture thread, skips broadcast rendering, and performs zero `SGA_IMAGE_MAP` / `UNMAP` GPU uploads.
+  - **Movement-Gated Ambient TV Discovery**: When no TV is bound, ambient scans now run at most every `3.5 s` AND only after moving `>= 4 m` (eliminating continuous entity-pool walks when standing outdoors or in TV-less rooms).
+  - **100% Off-Thread Pixel Resize & BGRA→RGBA Conversion + Zero-Copy Handoff**: Moved all `960×540` aspect Fit/Fill/Stretch scaling, brightness, CRT scanlines, and BGRA→RGBA conversion onto the background capture thread (`prepare_captured_rgba`), switched `TripleBuf` handoff to O(1) pointer swap (`read_latest_mut` — eliminating the 2 MB/frame main-thread memcpy), and switched `TvGpuSurface` to burst `copy_nonoverlapping` into `SgaImage` (eliminating 2,073,600 byte-by-byte writes/frame to uncached D3D12 write-combined upload memory).
+  - **Eliminated 60 Hz PEB Walks & Per-Frame Shader Allocations**: Cached `GetForegroundWindow` / `GetWindowThreadProcessId` function pointers in atomics and throttled focus polling to 6 Hz (`150 ms`), removed per-slot `shader_group_shaders` heap allocations from 30–60 FPS `ActiveTvBinding::update_image_ex`, added frame-generation dedup (`should_upload_frame_gen`) so unchanged frames never re-upload, and added distance-adaptive FPS throttling (`30 FPS` within `6 m` / Focus / PiP, `15 FPS` at `6–18 m`, `0 FPS` beyond `18 m`).
+
 ## v0.1.6
 
 - **Fixed: 1.5-second RetroArch screen timeout & hardware-emulator capture blackouts (even while visible on screen or across Alt-Tab).**

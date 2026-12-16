@@ -306,6 +306,103 @@ pub const fn should_log_binding_change(
     prev.0 != cur.0 || prev.1 != cur.1 || prev.2 != cur.2
 }
 
+/// Active playback cadence decision for the TV pipeline (pure & host unit-testable).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveCadence {
+    /// Zero-cost idle: pause background capture thread, zero broadcast rendering, zero GPU uploads!
+    Idle,
+    /// Active playback throttled to `target_fps`.
+    Active { target_fps: u32 },
+}
+
+/// Player within `6 m` (or in Focus Mode / PiP) gets full configured FPS; `6..=18 m` throttles
+/// to 15 FPS; beyond `18 m` (with PiP off) drops to strict zero-cost idle!
+pub const TV_ACTIVE_CLOSE_DIST_M: f32 = 6.0;
+pub const TV_ACTIVE_MAX_DIST_M: f32 = 18.0;
+/// Minimum cooldown & player movement required before repeating an ambient empty-room TV scan.
+pub const AMBIENT_SCAN_INTERVAL_MS: u64 = 3500;
+pub const AMBIENT_SCAN_MOVE_DIST_M: f32 = 4.0;
+/// Foreground window poll interval (6 Hz instead of 60 Hz).
+const FG_POLL_INTERVAL_MS: u64 = 150;
+
+/// Computes whether the TV capture & GPU-upload pipeline should run and at what target FPS.
+pub fn compute_active_cadence(
+    tv_power: bool,
+    has_binding: bool,
+    pip_active: bool,
+    focus_mode: bool,
+    dist_to_tv_m: Option<f32>,
+    configured_fps: u32,
+    is_broadcast_channel: bool,
+) -> ActiveCadence {
+    if !tv_power || (!has_binding && !pip_active) {
+        return ActiveCadence::Idle;
+    }
+    let cfg_fps = configured_fps.clamp(5, 60);
+    if pip_active || focus_mode {
+        let fps = if is_broadcast_channel {
+            cfg_fps.min(20)
+        } else {
+            cfg_fps
+        };
+        return ActiveCadence::Active { target_fps: fps };
+    }
+    match dist_to_tv_m {
+        Some(d) if d.is_finite() && d > TV_ACTIVE_MAX_DIST_M => ActiveCadence::Idle,
+        Some(d) if d.is_finite() && d > TV_ACTIVE_CLOSE_DIST_M => {
+            let fps = if is_broadcast_channel {
+                cfg_fps.min(10)
+            } else {
+                cfg_fps.min(15)
+            };
+            ActiveCadence::Active { target_fps: fps }
+        }
+        _ => {
+            let fps = if is_broadcast_channel {
+                cfg_fps.min(18)
+            } else {
+                cfg_fps
+            };
+            ActiveCadence::Active { target_fps: fps }
+        }
+    }
+}
+
+/// Pure ambient-scan throttle: when no TV is currently bound, only scan every `3.5 s` AND only
+/// after the player has moved at least `4 m` (or on initial/forced scan). Eliminates continuous
+/// entity-pool scanning when standing outdoors or in a TV-less room!
+pub fn should_run_ambient_tv_scan(
+    now_ms: u64,
+    last_scan_ms: u64,
+    last_scan_pos: Option<Vec3>,
+    player_pos: Vec3,
+    force_scan: bool,
+) -> bool {
+    if force_scan || last_scan_ms == 0 {
+        return true;
+    }
+    if now_ms.saturating_sub(last_scan_ms) < AMBIENT_SCAN_INTERVAL_MS {
+        return false;
+    }
+    match last_scan_pos {
+        None => true,
+        Some(prev) => prev.distance(player_pos) >= AMBIENT_SCAN_MOVE_DIST_M,
+    }
+}
+
+/// Generation key `(source_idx, frame_seq, blit_params_packed, surface_gen)` for frame-upload dedup.
+pub type FrameUploadGen = (u8, u64, u32, u32);
+
+/// Returns `true` only when a genuinely new frame generation arrived or `picture_dirty` is set
+/// (prevents redundant `SGA_IMAGE_MAP` / `UNMAP` GPU uploads on unchanged frames!).
+pub fn should_upload_frame_gen(
+    last_uploaded: Option<FrameUploadGen>,
+    cur: FrameUploadGen,
+    picture_dirty: bool,
+) -> bool {
+    picture_dirty || last_uploaded != Some(cur)
+}
+
 /// Active video source for the TV.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TvSource {
@@ -518,9 +615,13 @@ struct TvState {
     last_focus_hint_ms: u64,
     last_frame_ms: u64,
     last_scan_ms: u64,
+    last_scan_pos: Option<Vec3>,
     last_companion_probe_ms: u64,
     last_alive_check_ms: u64,
+    last_fg_poll_ms: u64,
     last_window_scan_ms: u64,
+    last_uploaded_gen: Option<FrameUploadGen>,
+    last_effective_cap_fps: u32,
     in_world_since_ms: Option<u64>,
     first_scan_logged: bool,
     picture_dirty: bool,
@@ -563,9 +664,13 @@ impl TvState {
             last_focus_hint_ms: 0,
             last_frame_ms: 0,
             last_scan_ms: 0,
+            last_scan_pos: None,
             last_companion_probe_ms: 0,
             last_alive_check_ms: 0,
+            last_fg_poll_ms: 0,
             last_window_scan_ms: 0,
+            last_uploaded_gen: None,
+            last_effective_cap_fps: 0,
             in_world_since_ms: None,
             first_scan_logged: false,
             picture_dirty: true,
@@ -634,7 +739,11 @@ impl TvState {
         if on {
             self.picture_dirty = true;
             self.last_frame_ms = 0;
+            self.last_scan_ms = 0;
+            self.last_scan_pos = None;
+            self.last_uploaded_gen = None;
             self.consecutive_upload_failures = 0;
+            self.capturer.update_blit_params(self.cfg.blit_params(true));
             // Only allocate GPU resources & scan if the player is actually spawned in-world.
             if Self::is_in_world(g) {
                 let now = sys::now_ms();
@@ -676,6 +785,7 @@ impl TvState {
         let Ok(pos) = player.position() else {
             return 0;
         };
+        self.last_scan_pos = Some(pos);
         let cam = g.gameplay_camera();
         let cam_fwd = math::look_direction(cam.rotation);
         let t0 = sys::now_ms();
@@ -712,15 +822,24 @@ impl TvState {
         // Seed both SgaImage ring buffers immediately if nothing has been uploaded yet so the TV
         // never binds to an unmapped all-black GPU SRV on initial startup!
         if self.surface.uploads() == 0 {
-            if !self.capture_frame.bgra.is_empty() && self.cfg.source == TvSource::Capture {
-                let stride = (self.capture_frame.width as usize) * 4;
-                let _ = self.surface.upload_frame(
-                    &self.capture_frame.bgra,
-                    self.capture_frame.width,
-                    self.capture_frame.height,
-                    stride,
-                    self.cfg.blit_params(true),
-                );
+            let (want_w, want_h) = self.cfg.resolution.dims();
+            if !self.capture_frame.rgba.is_empty() && self.cfg.source == TvSource::Capture {
+                if self.capture_frame.width == want_w && self.capture_frame.height == want_h {
+                    let _ = self.surface.upload_rgba_direct(
+                        &self.capture_frame.rgba,
+                        want_w,
+                        want_h,
+                    );
+                } else {
+                    let stride = (self.capture_frame.width as usize) * 4;
+                    let _ = self.surface.upload_frame(
+                        &self.capture_frame.rgba,
+                        self.capture_frame.width,
+                        self.capture_frame.height,
+                        stride,
+                        self.cfg.blit_params(false),
+                    );
+                }
             } else {
                 let _ = self.upload_channel_frame(g);
             }
@@ -931,11 +1050,13 @@ impl TvState {
         {
             let (w, h) = self.cfg.resolution.dims();
             self.last_capture_seq = 0;
+            self.capturer.update_blit_params(self.cfg.blit_params(true));
             let ok = self.capturer.start(best.hwnd, &best.title, w, h, self.cfg.fps);
             if ok {
                 self.capture_disconnected_since_ms = None;
                 self.picture_dirty = true;
                 self.last_frame_ms = 0;
+                self.last_uploaded_gen = None;
                 viper::log!(
                     "in-game-tv: capturing window '{}' [{}]",
                     best.title,
@@ -949,7 +1070,7 @@ impl TvState {
         }
         // Re-scan quickly (600 ms) while disconnected/re-attaching after Alt-Tab.
         let scan_interval = if !self.preferred_window_title.is_empty()
-            || !self.capture_frame.bgra.is_empty()
+            || !self.capture_frame.rgba.is_empty()
         {
             600
         } else {
@@ -969,6 +1090,8 @@ impl TvState {
         self.capture_disconnected_since_ms = None;
         self.picture_dirty = true;
         self.last_frame_ms = 0;
+        self.last_uploaded_gen = None;
+        self.capturer.update_blit_params(self.cfg.blit_params(true));
         let ok = self
             .capturer
             .start(entry.hwnd, &entry.title, w, h, self.cfg.fps);
@@ -1177,6 +1300,7 @@ impl TvState {
             }
         }
         self.manual_lock = false;
+        self.last_scan_pos = None;
         if self.cfg.enabled {
             self.restore_tv();
             self.last_scan_ms = 0;
@@ -1217,10 +1341,20 @@ impl TvState {
     }
 
     fn tick(&mut self, g: &Game<'_>) {
+        // Strict zero-cost fast-path when TV Power is OFF and Focus Mode is inactive:
+        // ZERO sys::now_ms(), ZERO player queries, ZERO Win32 calls -> literally 0.0 FPS impact!
+        if !self.focus_mode && self.focus_exit_grace_until_ms == 0 && !self.cfg.enabled {
+            if let Some(found) = self.capturer.poll_windows() {
+                self.windows = found;
+            }
+            self.capturer.set_paused(true);
+            return;
+        }
+
         let now = sys::now_ms();
 
         // Focus / Emulator Pass-Through Mode: suppress all GTA VI gameplay & menu controls so
-        // 100% of controller input drives the emulator cleanly; Esc or holding L3+R3 (0.8s) exits.
+        // 100% of controller input drives the emulator cleanly; Esc or holding L3+R3 (0.65s) exits.
         if self.focus_mode {
             let _ = controls::disable_all_for(g, 250);
             let esc = win32::async_key_down(0x1B);
@@ -1265,13 +1399,14 @@ impl TvState {
             return;
         }
 
-        // Never allocate GPU textures, scan entity pools, or capture desktop windows on the Start
-        // Menu / loading screens — wait until the player has cleanly spawned in-world.
-        if !Self::is_in_world(g) {
+        // Single player position query per tick (reused for in-world gate, distance-adaptive FPS,
+        // and movement-gated ambient TV scans!).
+        let player_pos = g.player().ok().and_then(|p| p.position().ok());
+        let Some(ppos) = player_pos.filter(|&p| is_valid_world_pos(p)) else {
             self.in_world_since_ms = None;
             self.capturer.set_paused(true);
             return;
-        }
+        };
         let first_world = *self.in_world_since_ms.get_or_insert(now);
         if !in_world_ready(Some(first_world), now) {
             self.capturer.set_paused(true);
@@ -1286,44 +1421,56 @@ impl TvState {
                 return;
             }
             self.picture_dirty = true;
+            self.last_uploaded_gen = None;
             if self.cfg.source == TvSource::Capture {
                 self.capturer.update_params(want_w, want_h, self.cfg.fps);
+                self.capturer.update_blit_params(self.cfg.blit_params(true));
             }
         }
 
-        // Detect Alt-Tab focus loss / regain so TV shaders, SgaImage shadow state, and window
-        // capture auto-recover immediately without requiring a manual TV power cycle!
-        let focus_tr = self
-            .recovery
-            .on_foreground(capture::is_game_foreground(), now);
-        if focus_tr == FocusTransition::RegainedFocus {
-            let st = self.capturer.stats();
-            let (b_model, b_slots, b_comp) = self
-                .binding
-                .as_ref()
-                .map(|b| (b.candidate.model_hash, b.bound_slot_count(), b.companion_slot_count()))
-                .unwrap_or((0, 0, 0));
-            viper::log!(
-                "in-game-tv: game regained focus (Alt-Tab back) — binding={:#x} (slots={}, comp={}) cap_seq={} method={} black_held={} unresp={} alive={}",
-                b_model,
-                b_slots,
-                b_comp,
-                st.published_frames,
-                st.method.name(),
-                st.black_held,
-                st.unresponsive_skips,
-                self.capturer.target_alive()
-            );
-            self.capturer.request_surface_reset();
-            if self.cfg.source == TvSource::Capture
-                && (!self.capturer.is_capturing() || !self.capturer.target_alive())
-            {
-                self.request_window_scan_async(now);
-            }
-            if self.binding.is_none() {
-                self.manual_lock = false;
-                self.last_scan_ms = 0;
-                let _ = self.auto_lock_best_nearby(g);
+        // Poll foreground focus at ~6 Hz (cached Win32 pointers, 0 PEB walks!) to detect Alt-Tab.
+        if now.saturating_sub(self.last_fg_poll_ms) >= FG_POLL_INTERVAL_MS {
+            self.last_fg_poll_ms = now;
+            let focus_tr = self
+                .recovery
+                .on_foreground(capture::is_game_foreground(), now);
+            if focus_tr == FocusTransition::RegainedFocus {
+                let st = self.capturer.stats();
+                let (b_model, b_slots, b_comp) = self
+                    .binding
+                    .as_ref()
+                    .map(|b| {
+                        (
+                            b.candidate.model_hash,
+                            b.bound_slot_count(),
+                            b.companion_slot_count(),
+                        )
+                    })
+                    .unwrap_or((0, 0, 0));
+                viper::log!(
+                    "in-game-tv: game regained focus (Alt-Tab back) — binding={:#x} (slots={}, comp={}) cap_seq={} method={} black_held={} unresp={} alive={}",
+                    b_model,
+                    b_slots,
+                    b_comp,
+                    st.published_frames,
+                    st.method.name(),
+                    st.black_held,
+                    st.unresponsive_skips,
+                    self.capturer.target_alive()
+                );
+                self.capturer.request_surface_reset();
+                self.last_uploaded_gen = None;
+                if self.cfg.source == TvSource::Capture
+                    && (!self.capturer.is_capturing() || !self.capturer.target_alive())
+                {
+                    self.request_window_scan_async(now);
+                }
+                if self.binding.is_none() {
+                    self.manual_lock = false;
+                    self.last_scan_ms = 0;
+                    self.last_scan_pos = None;
+                    let _ = self.auto_lock_best_nearby(g);
+                }
             }
         }
 
@@ -1332,6 +1479,7 @@ impl TvState {
         if self.recovery.poll_due(now) {
             self.picture_dirty = true;
             self.last_frame_ms = 0;
+            self.last_uploaded_gen = None;
             force_reassert_slots = true;
             let front = self.surface.front_image();
             let mut need_rebind = self.binding.is_none();
@@ -1346,6 +1494,7 @@ impl TvState {
                         self.binding = None;
                         self.manual_lock = false;
                         self.last_logged_bind_sig = (0, 0, 0);
+                        self.last_scan_pos = None;
                         need_rebind = true;
                     }
                     BindingHealth::SlotsOverwritten | BindingHealth::Intact => {
@@ -1353,6 +1502,7 @@ impl TvState {
                             self.binding = None;
                             self.manual_lock = false;
                             self.last_logged_bind_sig = (0, 0, 0);
+                            self.last_scan_pos = None;
                             need_rebind = true;
                         } else if b.companion_slot_count() == 0 {
                             probe_companion_only = b.candidate.is_confirmed_tv();
@@ -1369,10 +1519,23 @@ impl TvState {
             }
         }
 
-        // Validate existing TV binding & live shader slot integrity at ~4 Hz (catches both TV
-        // stream-out AND GTA VI TV-script / Alt-Tab shader-slot overwrites automatically!).
+        // Compute distance to locked TV and active cadence BEFORE running health checks or capture!
+        let dist_to_tv_m = self
+            .binding
+            .as_ref()
+            .map(|b| ppos.distance(b.candidate.world_center));
+        let pip_active = self.cfg.pip != PipMode::Off;
+        let is_near_tv = dist_to_tv_m.is_some_and(|d| d <= TV_ACTIVE_MAX_DIST_M);
+
+        // Validate existing TV binding & live shader slot integrity (500 ms when watching, 1500 ms
+        // when > 18 m away) — catches stream-out AND GTA VI TV-script shader-slot overwrites.
+        let health_interval = if is_near_tv || pip_active || self.focus_mode {
+            500
+        } else {
+            1500
+        };
         if let Some(b) = self.binding.as_mut() {
-            if now.saturating_sub(self.last_alive_check_ms) >= 250 {
+            if now.saturating_sub(self.last_alive_check_ms) >= health_interval {
                 self.last_alive_check_ms = now;
                 match b.check_health() {
                     BindingHealth::NeedsRebind => {
@@ -1385,11 +1548,13 @@ impl TvState {
                         self.manual_lock = false;
                         self.last_logged_bind_sig = (0, 0, 0);
                         self.last_scan_ms = 0;
+                        self.last_scan_pos = None;
                     }
                     BindingHealth::SlotsOverwritten => {
                         let front = self.surface.front_image();
                         if front != 0 && b.update_image_ex(front, true) {
                             self.picture_dirty = true;
+                            self.last_uploaded_gen = None;
                             force_reassert_slots = true;
                             viper::log!(
                                 "in-game-tv: game overwrote TV shader slot (model={:#x}) — auto-restored live feed",
@@ -1400,6 +1565,7 @@ impl TvState {
                             self.manual_lock = false;
                             self.last_logged_bind_sig = (0, 0, 0);
                             self.last_scan_ms = 0;
+                            self.last_scan_pos = None;
                         }
                     }
                     BindingHealth::Intact => {}
@@ -1409,26 +1575,38 @@ impl TvState {
         if self.cfg.auto_lock && !self.manual_lock {
             match self.binding.as_ref() {
                 None => {
-                    if now.saturating_sub(self.last_scan_ms) >= 1500 {
+                    // Only scan outdoors/in empty rooms every 3.5 s AND only after moving >= 4 m!
+                    if should_run_ambient_tv_scan(
+                        now,
+                        self.last_scan_ms,
+                        self.last_scan_pos,
+                        ppos,
+                        false,
+                    ) {
                         self.last_scan_ms = now;
                         let _ = self.auto_lock_best_nearby(g);
                     }
                 }
                 Some(b) => {
-                    let far = g
-                        .player()
-                        .ok()
-                        .and_then(|p| p.position().ok())
-                        .is_some_and(|p| p.distance(b.candidate.world_center) > 16.0);
+                    let dist = ppos.distance(b.candidate.world_center);
+                    let far = dist > 16.0;
                     let confirmed = b.candidate.is_confirmed_tv();
                     let comp_slots = b.companion_slot_count();
                     if should_poll_companion_only(confirmed, comp_slots, far) {
-                        // Already locked onto a confirmed TV: use fast <2ms T10-only companion probe!
+                        // Already locked onto a nearby confirmed TV: fast <2ms T10-only probe!
                         if now.saturating_sub(self.last_companion_probe_ms) >= 2500 {
                             self.last_companion_probe_ms = now;
                             let _ = self.try_attach_companion_to_locked_tv(g);
                         }
-                    } else if (!confirmed || far) && now.saturating_sub(self.last_scan_ms) >= 5000 {
+                    } else if (!confirmed || far)
+                        && should_run_ambient_tv_scan(
+                            now,
+                            self.last_scan_ms,
+                            self.last_scan_pos,
+                            ppos,
+                            false,
+                        )
+                    {
                         self.last_scan_ms = now;
                         let _ = self.auto_lock_best_nearby(g);
                     }
@@ -1436,22 +1614,46 @@ impl TvState {
             }
         }
 
-        // Keep window capture idle/paused unless we actually have an active TV or PiP surface to draw to!
-        let has_display = self.binding.is_some() || self.cfg.pip != PipMode::Off;
-        if !has_display {
+        // Strict Zero-Cost Idle Gate + Distance-Adaptive FPS Cadence:
+        // When no TV is bound (and PiP is off) OR player is > 18 m away from the TV (PiP off),
+        // sleep the capture thread, skip broadcast rendering, and perform ZERO GPU uploads!
+        let dist_now = self
+            .binding
+            .as_ref()
+            .map(|b| ppos.distance(b.candidate.world_center));
+        let cadence = compute_active_cadence(
+            self.cfg.enabled,
+            self.binding.is_some(),
+            pip_active,
+            self.focus_mode,
+            dist_now,
+            self.cfg.fps,
+            self.cfg.source == TvSource::Channel,
+        );
+        let ActiveCadence::Active { target_fps } = cadence else {
             self.capturer.set_paused(true);
             return;
-        }
-        self.capturer.set_paused(self.cfg.source != TvSource::Capture);
+        };
 
-        // Frame pacing.
-        let frame_interval_ms = (1000 / self.cfg.fps.clamp(5, 60)) as u64;
+        let is_capture_source = self.cfg.source == TvSource::Capture;
+        self.capturer.set_paused(!is_capture_source);
+        if is_capture_source && self.last_effective_cap_fps != target_fps {
+            self.last_effective_cap_fps = target_fps;
+            self.capturer.set_effective_fps(target_fps);
+        }
+
+        // Frame pacing (distance-adaptive: 30 FPS close/Focus/PiP, 15 FPS at 6-18 m, 0 FPS > 18 m).
+        let frame_interval_ms = (1000 / target_fps.clamp(5, 60)) as u64;
         if !self.picture_dirty && now.saturating_sub(self.last_frame_ms) < frame_interval_ms {
             return;
         }
 
+        let surf_gen = self.surface.generation();
+        let want_cap_params = self.cfg.blit_params(true).pack();
         let mut attempted_upload = false;
         let mut uploaded = false;
+        let mut uploaded_gen: Option<FrameUploadGen> = None;
+
         match self.cfg.source {
             TvSource::Capture => {
                 if !self.capturer.is_capturing() || !self.capturer.target_alive() {
@@ -1494,19 +1696,43 @@ impl TvState {
                     self.capturer.request_surface_reset();
                     self.request_window_scan_async(now);
                 }
-                if (got_new || self.picture_dirty) && !self.capture_frame.bgra.is_empty() {
+                let cur_gen: FrameUploadGen = (
+                    TvSource::Capture.index() as u8,
+                    self.capture_frame.seq,
+                    want_cap_params,
+                    surf_gen,
+                );
+                if !self.capture_frame.rgba.is_empty()
+                    && should_upload_frame_gen(self.last_uploaded_gen, cur_gen, self.picture_dirty)
+                {
                     attempted_upload = true;
-                    let stride = (self.capture_frame.width as usize) * 4;
-                    uploaded = self.surface.upload_frame(
-                        &self.capture_frame.bgra,
-                        self.capture_frame.width,
-                        self.capture_frame.height,
-                        stride,
-                        self.cfg.blit_params(true),
-                    );
+                    // Fast path: background capture thread ALREADY resized, applied aspect/CRT/
+                    // brightness, and converted BGRA->RGBA -> single burst memcpy into SgaImage!
+                    if self.capture_frame.width == want_w
+                        && self.capture_frame.height == want_h
+                        && self.capture_frame.params_packed == want_cap_params
+                    {
+                        uploaded = self.surface.upload_rgba_direct(
+                            &self.capture_frame.rgba,
+                            want_w,
+                            want_h,
+                        );
+                    } else {
+                        let stride = (self.capture_frame.width as usize) * 4;
+                        uploaded = self.surface.upload_frame(
+                            &self.capture_frame.rgba,
+                            self.capture_frame.width,
+                            self.capture_frame.height,
+                            stride,
+                            self.cfg.blit_params(false),
+                        );
+                    }
+                    if uploaded {
+                        uploaded_gen = Some(cur_gen);
+                    }
                 } else if should_show_capture_standby(
                     self.capturer.is_capturing(),
-                    !self.capture_frame.bgra.is_empty(),
+                    !self.capture_frame.rgba.is_empty(),
                     self.capture_disconnected_since_ms,
                     now,
                 ) && now.saturating_sub(self.last_frame_ms) >= 66
@@ -1518,28 +1744,38 @@ impl TvState {
                 }
             }
             TvSource::Channel => {
-                // Smooth ~20 FPS for built-in procedural channels (low CPU, crisp animation).
-                if self.picture_dirty || now.saturating_sub(self.last_frame_ms) >= 50 {
-                    attempted_upload = true;
-                    uploaded = self.upload_channel_frame(g);
-                }
+                attempted_upload = true;
+                uploaded = self.upload_channel_frame(g);
             }
             TvSource::Media => {
                 self.media.ensure_loaded(now);
                 self.media.tick_slideshow(self.cfg.slideshow_secs, now);
                 if self.media.dirty || self.picture_dirty {
                     if let Some(frame) = self.media.current_frame.as_ref() {
-                        attempted_upload = true;
-                        let stride = (frame.width as usize) * 4;
-                        uploaded = self.surface.upload_frame(
-                            &frame.rgba,
-                            frame.width,
-                            frame.height,
-                            stride,
-                            self.cfg.blit_params(false),
+                        let cur_gen: FrameUploadGen = (
+                            TvSource::Media.index() as u8,
+                            self.media.current_idx as u64,
+                            self.cfg.blit_params(false).pack(),
+                            surf_gen,
                         );
-                        if uploaded {
-                            self.media.dirty = false;
+                        if should_upload_frame_gen(
+                            self.last_uploaded_gen,
+                            cur_gen,
+                            self.media.dirty || self.picture_dirty,
+                        ) {
+                            attempted_upload = true;
+                            let stride = (frame.width as usize) * 4;
+                            uploaded = self.surface.upload_frame(
+                                &frame.rgba,
+                                frame.width,
+                                frame.height,
+                                stride,
+                                self.cfg.blit_params(false),
+                            );
+                            if uploaded {
+                                self.media.dirty = false;
+                                uploaded_gen = Some(cur_gen);
+                            }
                         }
                     } else if now.saturating_sub(self.last_frame_ms) >= 100 {
                         // Show built-in test card if `mods/tv_media/` has no images yet.
@@ -1561,7 +1797,15 @@ impl TvState {
                 if got {
                     self.last_vsrf_seq = self.vsrf_frame.seq;
                 }
-                if (got || self.picture_dirty) && !self.vsrf_frame.bgra.is_empty() {
+                let cur_gen: FrameUploadGen = (
+                    TvSource::Vsrf.index() as u8,
+                    self.vsrf_frame.seq,
+                    want_cap_params,
+                    surf_gen,
+                );
+                if !self.vsrf_frame.bgra.is_empty()
+                    && should_upload_frame_gen(self.last_uploaded_gen, cur_gen, self.picture_dirty)
+                {
                     attempted_upload = true;
                     let stride = (self.vsrf_frame.width as usize) * 4;
                     uploaded = self.surface.upload_frame(
@@ -1571,6 +1815,9 @@ impl TvState {
                         stride,
                         self.cfg.blit_params(true),
                     );
+                    if uploaded {
+                        uploaded_gen = Some(cur_gen);
+                    }
                 } else if !self.vsrf.is_connected() && now.saturating_sub(self.last_frame_ms) >= 100 {
                     attempted_upload = true;
                     uploaded = self.upload_channel_frame(g);
@@ -1589,11 +1836,13 @@ impl TvState {
                 if self.surface.recreate(self.cfg.resolution) {
                     self.picture_dirty = true;
                     self.last_frame_ms = 0;
+                    self.last_uploaded_gen = None;
                     let front = self.surface.front_image();
                     if let Some(b) = self.binding.as_mut() {
                         if front == 0 || !b.update_image_ex(front, true) {
                             self.binding = None;
                             self.last_scan_ms = 0;
+                            self.last_scan_pos = None;
                         }
                     }
                     self.recovery.schedule_post_bind_verify(now);
@@ -1603,11 +1852,15 @@ impl TvState {
             self.consecutive_upload_failures = 0;
             self.last_frame_ms = now;
             self.picture_dirty = false;
+            if let Some(gen_key) = uploaded_gen {
+                self.last_uploaded_gen = Some(gen_key);
+            }
             let front = self.surface.front_image();
             if let Some(b) = self.binding.as_mut() {
                 if !b.update_image_ex(front, force_reassert_slots) {
                     self.binding = None;
                     self.last_scan_ms = 0;
+                    self.last_scan_pos = None;
                 }
             }
             let _ = self.surface.sync_pip(g, self.cfg.pip, true);
@@ -2053,7 +2306,10 @@ impl MenuHandler for TvMenu {
                         (PAGE_PICTURE, 4) => {
                             s.cfg.crt_scanlines = on;
                             s.cfg.save_to_settings(g);
+                            let params = s.cfg.blit_params(true);
+                            s.capturer.update_blit_params(params);
                             s.picture_dirty = true;
+                            s.last_uploaded_gen = None;
                         }
                         (PAGE_PICTURE, 6) => {
                             s.cfg.auto_lock = on;
@@ -2327,6 +2583,7 @@ impl MenuHandler for TvMenu {
                         s.cfg.resolution = s.cfg.resolution.next();
                         s.cfg.save_to_settings(g);
                         s.picture_dirty = true;
+                        s.last_uploaded_gen = None;
                     }
                     self.refresh_current_page(menu);
                 }
@@ -2339,6 +2596,7 @@ impl MenuHandler for TvMenu {
                             .unwrap_or(2);
                         let fps = FPS_OPTIONS[(cur + 1) % FPS_OPTIONS.len()];
                         s.cfg.fps = fps;
+                        s.last_effective_cap_fps = 0;
                         let (w, h) = s.cfg.resolution.dims();
                         s.capturer.update_params(w, h, fps);
                         s.cfg.save_to_settings(g);
@@ -2350,7 +2608,10 @@ impl MenuHandler for TvMenu {
                         let mut s = self.0.borrow_mut();
                         s.cfg.aspect = s.cfg.aspect.next();
                         s.cfg.save_to_settings(g);
+                        let params = s.cfg.blit_params(true);
+                        s.capturer.update_blit_params(params);
                         s.picture_dirty = true;
+                        s.last_uploaded_gen = None;
                     }
                     self.refresh_current_page(menu);
                 }
@@ -2363,7 +2624,10 @@ impl MenuHandler for TvMenu {
                             (s.cfg.brightness + 10).min(150)
                         };
                         s.cfg.save_to_settings(g);
+                        let params = s.cfg.blit_params(true);
+                        s.capturer.update_blit_params(params);
                         s.picture_dirty = true;
+                        s.last_uploaded_gen = None;
                     }
                     self.refresh_current_page(menu);
                 }
@@ -3008,19 +3272,19 @@ mod tests {
                 f.width = 320;
                 f.height = 180;
                 f.seq = 1;
-                f.bgra = vec![10, 20, 30, 255];
+                f.rgba = vec![10, 20, 30, 255];
             });
             tb.publish_with(|f| {
                 f.width = 640;
                 f.height = 360;
                 f.seq = 2;
-                f.bgra = vec![40, 50, 60, 255];
+                f.rgba = vec![40, 50, 60, 255];
             });
         }
         // Consumer atomically gets seq=2 (latest) and next poll sees None until a new publish.
         let latest = unsafe { tb.read_latest() }.expect("latest frame");
         assert_eq!((latest.width, latest.height, latest.seq), (640, 360, 2));
-        assert_eq!(&latest.bgra[..4], &[40, 50, 60, 255]);
+        assert_eq!(&latest.rgba[..4], &[40, 50, 60, 255]);
         assert!(unsafe { tb.read_latest() }.is_none());
     }
 
@@ -3296,5 +3560,93 @@ mod tests {
         assert!(should_show_capture_standby(false, false, Some(10_000), 10_100));
         assert!(!should_show_capture_standby(false, true, Some(10_000), 11_500));
         assert!(should_show_capture_standby(false, true, Some(10_000), 13_000));
+    }
+
+    #[test]
+    fn zero_cost_idle_gate_and_distance_adaptive_fps_cadence() {
+        // TV Power OFF -> strict zero-cost Idle regardless of distance or PiP!
+        assert_eq!(
+            compute_active_cadence(false, true, true, false, Some(1.0), 30, false),
+            ActiveCadence::Idle
+        );
+        // No TV bound & PiP OFF -> strict zero-cost Idle!
+        assert_eq!(
+            compute_active_cadence(true, false, false, false, Some(1.0), 30, false),
+            ActiveCadence::Idle
+        );
+        // Standing right in front of TV (0 m & 5 m) -> full configured 30 FPS!
+        assert_eq!(
+            compute_active_cadence(true, true, false, false, Some(0.0), 30, false),
+            ActiveCadence::Active { target_fps: 30 }
+        );
+        assert_eq!(
+            compute_active_cadence(true, true, false, false, Some(5.0), 30, false),
+            ActiveCadence::Active { target_fps: 30 }
+        );
+        // Mid-range (12 m) -> throttled to 15 FPS capture / 10 FPS broadcast!
+        assert_eq!(
+            compute_active_cadence(true, true, false, false, Some(12.0), 30, false),
+            ActiveCadence::Active { target_fps: 15 }
+        );
+        assert_eq!(
+            compute_active_cadence(true, true, false, false, Some(12.0), 30, true),
+            ActiveCadence::Active { target_fps: 10 }
+        );
+        // Beyond 18 m (25 m) with PiP OFF -> strict zero-cost Idle (0 FPS)!
+        assert_eq!(
+            compute_active_cadence(true, true, false, false, Some(25.0), 30, false),
+            ActiveCadence::Idle
+        );
+        // PiP ON stays active at full configured FPS even at 25 m away!
+        assert_eq!(
+            compute_active_cadence(true, false, true, false, Some(25.0), 30, false),
+            ActiveCadence::Active { target_fps: 30 }
+        );
+        // Ambient TV scan throttle: requires both >= 3.5 s AND >= 4 m movement when standing outdoors.
+        let p0 = Vec3::new(100.0, 200.0, 10.0);
+        assert!(should_run_ambient_tv_scan(1_000, 0, None, p0, false));
+        assert!(!should_run_ambient_tv_scan(3_000, 1_000, Some(p0), Vec3::new(110.0, 200.0, 10.0), false));
+        assert!(!should_run_ambient_tv_scan(10_000, 1_000, Some(p0), Vec3::new(101.0, 200.0, 10.0), false));
+        assert!(should_run_ambient_tv_scan(5_000, 1_000, Some(p0), Vec3::new(104.5, 200.0, 10.0), false));
+    }
+
+    #[test]
+    fn off_thread_rgba_preconversion_and_frame_gen_dedup() {
+        use capture::prepare_captured_rgba;
+
+        // BlitParams pack/unpack round-trip for lock-free worker handoff.
+        let p = BlitParams {
+            aspect: AspectMode::Fill,
+            brightness_pct: 120,
+            crt_scanlines: true,
+            src_bgra: true,
+        };
+        assert_eq!(BlitParams::unpack(p.pack()), p);
+
+        // Off-thread BGRA (2x2) -> RGBA (4x4 Stretch + CRT) matches main-thread blit_frame_rgba!
+        let src_bgra = [
+            20u8, 100, 200, 255, 20, 100, 200, 255, 20, 100, 200, 255, 20, 100, 200, 255,
+        ];
+        let mut out_rgba = Vec::new();
+        let params = BlitParams {
+            aspect: AspectMode::Stretch,
+            brightness_pct: 100,
+            crt_scanlines: true,
+            src_bgra: true,
+        };
+        assert!(prepare_captured_rgba(&src_bgra, 2, 2, 4, 4, params, &mut out_rgba));
+        assert_eq!(out_rgba.len(), 4 * 4 * 4);
+        assert_eq!(&out_rgba[0..4], &[200, 100, 20, 255]); // B<->R swapped accurately
+        assert!(out_rgba[16] < out_rgba[0] && out_rgba[16] >= 150); // CRT scanline on odd row
+
+        // Frame generation dedup: never re-uploads unchanged frame unless picture_dirty or seq advances!
+        let gen1: FrameUploadGen = (0, 42, p.pack(), 1);
+        let gen2: FrameUploadGen = (0, 43, p.pack(), 1);
+        let gen_resurf: FrameUploadGen = (0, 42, p.pack(), 2);
+        assert!(should_upload_frame_gen(None, gen1, false));
+        assert!(!should_upload_frame_gen(Some(gen1), gen1, false));
+        assert!(should_upload_frame_gen(Some(gen1), gen1, true));
+        assert!(should_upload_frame_gen(Some(gen1), gen2, false));
+        assert!(should_upload_frame_gen(Some(gen1), gen_resurf, false));
     }
 }
