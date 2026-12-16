@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.1.15
+
+- **Fixed: Focus Mode With PiP Active Now Cleanly Zooms PiP Instead of Yanking to the Locked 3D TV**:
+  - Migrated the Focus PiP Zoom setting to clean key **`pip_focus_zoom`** (default **`true`**), ignoring stale `focus_theater_overlay = false` entries saved by `v0.1.13` so every upgrading user gets the exact right behavior out of the box: **PiP ON -> Focus zooms PiP into 88% Theater** (destroying any active 3D TV focus camera!), **PiP OFF -> Focus zooms straight onto the real 3D TV** (zero 2D overlay!).
+  - Also cleanly switches between PiP Focus Zoom and 3D TV Focus Camera if PiP is toggled while already in Focus Mode.
+- **Fixed: Hotel TV (`0x2edb4c399c8bfad6`) & Other 7-Shader Leonida TVs Timing Out While Still Bound**:
+  - Diagnosed from live Hotel TV logs (`TV #fad6 (7 sh)`, `slots=13, comp=11`): non-Jason 7-shader TVs previously fell through `select_shader_indices_for_model` and bound ONLY `sh[5]` (dark reflective outer glass coat, 2 slots) + `T10` (`11` slots) — so when GTA VI's native TV script turned off `T10` after ~30 seconds, the Hotel TV went dark even while `alive=true`!
+  - Added **`MODEL_HOTEL_TV` (`0x2edb4c399c8bfad6`)** to verified Leonida TV models and upgraded shader auto-selection to **`ShaderRole` classification** (`ActiveDisplay`, `PanelDiffuse` widescreen texture detection, `GlassCoat`, `Casing`) so **BOTH** the Hotel TV AND every other 7-shader flatscreen / widescreen multi-shader TV across Leonida automatically bind their permanent front display panel (`sh[2]` / `ActiveDisplay` / `PanelDiffuse`) instead of dark outer glass `sh[5]` alone!
+  - Appended live TV state (`tv`, `slots`, `comp`, `blank`, `hdr`) to the existing 10 s capture perf heartbeat and shader role tags (`A/P/G/C`) to bind diagnostics.
+
 ## v0.1.14
 
 - **Best-of-Both-Worlds Focus Mode (PiP ON -> Zooms PiP; PiP OFF -> Zooms Real 3D TV)**:

@@ -89,16 +89,16 @@ const FOCUS_OFF_MSG: &str = "Focus / Emulator Pass-Through OFF";
 
 /// Pure decision helper: Focus / Emulator Pass-Through Mode expands Picture-in-Picture into a
 /// centered 88% 2D Theater overlay whenever Picture-in-Picture is enabled (`mode != PipMode::Off`)
-/// and `focus_theater_overlay` is enabled (default `true`).
+/// and `pip_focus_zoom` is enabled (default `true`).
 ///
 /// - When PiP is **OFF**: ALWAYS returns `false` -> ZERO 2D overlay! Focus zooms the 3D camera
 ///   straight onto the real 3D in-world TV.
 /// - When PiP is **ON**: returns `true` by default -> Focus smoothly zooms the PiP into Focus
-///   Theater (never yanking the 3D camera onto a distant in-world TV!), unless the user toggles
-///   `Focus Theater 2D Overlay` OFF.
+///   Theater (never yanking the 3D camera onto a locked in-world TV!), unless the user toggles
+///   `PiP Focus Theater Zoom` OFF.
 #[inline]
-pub const fn focus_uses_pip_zoom(mode: PipMode, focus_theater_overlay: bool) -> bool {
-    !matches!(mode, PipMode::Off) && focus_theater_overlay
+pub const fn focus_uses_pip_zoom(mode: PipMode, pip_focus_zoom: bool) -> bool {
+    !matches!(mode, PipMode::Off) && pip_focus_zoom
 }
 
 /// Pure decision helper: Focus Mode NEVER draws a 2D world-projected PiP-style overlay on top of
@@ -557,9 +557,10 @@ pub struct TvConfig {
     pub auto_power_on: bool,
     pub render_mode: TvRenderMode,
     /// When Picture-in-Picture is enabled (default `true`), Focus Mode zooms the PiP into a
-    /// centered 88% Theater view instead of aiming the 3D camera at an in-world TV. NEVER activates
-    /// when PiP is Off!
-    pub focus_theater_overlay: bool,
+    /// centered 88% Theater view instead of aiming the 3D camera at the locked 3D TV.
+    /// Persisted under clean key `"pip_focus_zoom"` (ignoring stale v0.1.13
+    /// `focus_theater_overlay = false` entries). NEVER activates when PiP is Off!
+    pub pip_focus_zoom: bool,
     pub hide_back_of_tv: bool,
     pub emissive_glow: EmissiveGlow,
     pub source: TvSource,
@@ -582,7 +583,7 @@ impl Default for TvConfig {
         Self {
             auto_power_on: false,
             render_mode: TvRenderMode::WorldShader,
-            focus_theater_overlay: true,
+            pip_focus_zoom: true,
             hide_back_of_tv: true,
             emissive_glow: EmissiveGlow::Vivid,
             source: TvSource::Channel,
@@ -612,8 +613,10 @@ impl TvConfig {
         if let Some(v) = s.get("render_mode") {
             c.render_mode = TvRenderMode::parse(&v);
         }
-        if let Some(v) = s.get_bool("focus_theater_overlay") {
-            c.focus_theater_overlay = v;
+        // Clean v0.1.15 key `"pip_focus_zoom"` (defaults true; intentionally ignores stale v0.1.13
+        // `focus_theater_overlay = false` so users upgrading immediately get PiP Focus Zoom!).
+        if let Some(v) = s.get_bool("pip_focus_zoom") {
+            c.pip_focus_zoom = v;
         }
         if let Some(v) = s.get_bool("hide_back_of_tv") {
             c.hide_back_of_tv = v;
@@ -667,7 +670,7 @@ impl TvConfig {
         let s = g.settings();
         let _ = s.set("auto_power_on", self.auto_power_on);
         let _ = s.set("render_mode", self.render_mode.key());
-        let _ = s.set("focus_theater_overlay", self.focus_theater_overlay);
+        let _ = s.set("pip_focus_zoom", self.pip_focus_zoom);
         let _ = s.set("hide_back_of_tv", self.hide_back_of_tv);
         let _ = s.set("emissive_glow", self.emissive_glow.key());
         let _ = s.set("source", self.source.key());
@@ -1667,10 +1670,10 @@ impl TvState {
         let _ = controls::disable_all_for(g, 250);
 
         self.surface.hide_world_screen(g);
-        if focus_uses_pip_zoom(self.cfg.pip, self.cfg.focus_theater_overlay) {
-            // Opt-in Focus Theater 2D Overlay (requires BOTH PiP enabled AND `focus_theater_overlay`):
-            // smoothly zoom the PiP screen to a centered 88% Theater viewport with full emulator
-            // controller pass-through instead of aiming the 3D camera at an in-world TV prop!
+        if focus_uses_pip_zoom(self.cfg.pip, self.cfg.pip_focus_zoom) {
+            // PiP is active & PiP Focus Theater Zoom is enabled (default ON): smoothly zoom the
+            // PiP screen to a centered 88% Theater viewport with full emulator controller
+            // pass-through — NEVER yanks the 3D camera onto a locked in-world TV prop!
             if !self.tv_power {
                 self.set_power(g, true);
             }
@@ -1684,7 +1687,8 @@ impl TvState {
             let (z, _) = self.current_pip_zoom(now);
             self.sync_pip_now(g, self.tv_power, z);
             viper::log!(
-                "in-game-tv: focus/emulator pass-through ON (PiP Theater Zoom — Esc or hold L3+R3 0.65s to exit)"
+                "in-game-tv: focus/emulator pass-through ON (PiP Theater Zoom, pip={:?} — Esc or hold L3+R3 0.65s to exit)",
+                self.cfg.pip
             );
             return;
         }
@@ -2194,15 +2198,32 @@ impl TvState {
                         let fps_real = (ps.frames as f32 * 1000.0) / (dt_ms as f32);
                         let avg_cap = (ps.cap_ms_sum as f32) / (ps.frames as f32);
                         let avg_conv = (ps.conv_ms_sum as f32) / (ps.frames as f32);
+                        let (b_mh, b_slots, b_comp, b_blank) = self
+                            .binding
+                            .as_ref()
+                            .map(|b| {
+                                (
+                                    b.candidate.model_hash,
+                                    b.bound_slot_count(),
+                                    b.companion_slot_count(),
+                                    b.is_backface_blanked(),
+                                )
+                            })
+                            .unwrap_or((0, 0, 0, false));
                         viper::log!(
-                            "in-game-tv: capture perf {:.1} fps (target={}, cap={:.1}ms, conv={:.1}ms, method={}, {}x{})",
+                            "in-game-tv: capture perf {:.1} fps (target={}, cap={:.1}ms, conv={:.1}ms, method={}, {}x{}, tv={:#x} slots={} comp={} blank={} hdr={})",
                             fps_real,
                             target_fps,
                             avg_cap,
                             avg_conv,
                             ps.method.name(),
                             want_w,
-                            want_h
+                            want_h,
+                            b_mh,
+                            b_slots,
+                            b_comp,
+                            b_blank,
+                            self.surface.is_hdr_ready()
                         );
                     }
                 }
@@ -2553,7 +2574,7 @@ fn register(m: &mut Mod) {
         let mut s = st.borrow_mut();
         let on = s.toggle_focus(g);
         let msg = if on {
-            if focus_uses_pip_zoom(s.cfg.pip, s.cfg.focus_theater_overlay) {
+            if focus_uses_pip_zoom(s.cfg.pip, s.cfg.pip_focus_zoom) {
                 FOCUS_PIP_ON_HINT
             } else {
                 FOCUS_ON_HINT
@@ -2848,8 +2869,8 @@ impl TvMenu {
                     .description("Automatically lock onto the nearest TV prop when powered on."),
                 Row::toggle("Auto Power On at Launch", s.cfg.auto_power_on)
                     .description("Automatically power the TV on when GTA VI loads (OFF by default for 0 FPS overhead)."),
-                Row::toggle("Focus Theater 2D Overlay", s.cfg.focus_theater_overlay)
-                    .description("Default ON when PiP is active: Focus zooms the PiP into an 88% Theater view instead of the 3D TV. Never shows when PiP is Off!"),
+                Row::toggle("PiP Focus Theater Zoom", s.cfg.pip_focus_zoom)
+                    .description("Default ON: when PiP is active, Focus zooms the PiP into an 88% Theater view instead of the locked 3D TV. Never shows when PiP is Off!"),
             ],
         )
     }
@@ -2964,7 +2985,7 @@ impl MenuHandler for TvMenu {
                             s.cfg.save_to_settings(g);
                         }
                         (PAGE_PICTURE, 10) => {
-                            s.cfg.focus_theater_overlay = on;
+                            s.cfg.pip_focus_zoom = on;
                             s.cfg.save_to_settings(g);
                             if s.focus_mode {
                                 let tv_on = s.tv_power;
@@ -3002,7 +3023,7 @@ impl MenuHandler for TvMenu {
                     menu.close();
                     let hint = {
                         let s = self.0.borrow();
-                        if focus_uses_pip_zoom(s.cfg.pip, s.cfg.focus_theater_overlay) {
+                        if focus_uses_pip_zoom(s.cfg.pip, s.cfg.pip_focus_zoom) {
                             FOCUS_PIP_ON_HINT
                         } else {
                             FOCUS_ON_HINT
@@ -3362,11 +3383,19 @@ impl MenuHandler for TvMenu {
                         s.picture_dirty = true;
                         s.last_uploaded_gen = None;
                         let on = s.tv_power;
-                        let z = if s.focus_mode && focus_uses_pip_zoom(pip, s.cfg.focus_theater_overlay) {
-                            1.0
-                        } else {
-                            0.0
-                        };
+                        let use_pip_zoom =
+                            s.focus_mode && focus_uses_pip_zoom(pip, s.cfg.pip_focus_zoom);
+                        if s.focus_mode {
+                            if use_pip_zoom {
+                                if let Some(cam) = s.focus_cam.take() {
+                                    let _ = g.stop_rendering_cameras(150);
+                                    cam.destroy();
+                                }
+                            } else if s.focus_cam.is_none() {
+                                s.apply_focus_camera(g, 250, true);
+                            }
+                        }
+                        let z = if use_pip_zoom { 1.0 } else { 0.0 };
                         s.pip_zoom_cur = z;
                         s.pip_zoom_target = z;
                         s.sync_pip_now(g, on, z);
@@ -4789,7 +4818,7 @@ mod tests {
         // RenderMode defaults to WorldShader (true 3D TV model, NEVER floating on HUD or covering
         // the 3D TV on Focus Mode!), and migrates legacy `"crisp"` & `"focus_crisp"` -> WorldShader.
         assert_eq!(TvConfig::default().render_mode, TvRenderMode::WorldShader);
-        assert!(TvConfig::default().focus_theater_overlay);
+        assert!(TvConfig::default().pip_focus_zoom);
         assert!(TvConfig::default().hide_back_of_tv);
         assert_eq!(TvRenderMode::parse("shader"), TvRenderMode::WorldShader);
         assert_eq!(TvRenderMode::parse("crisp"), TvRenderMode::WorldShader);
@@ -5162,17 +5191,18 @@ mod tests {
     fn focus_mode_with_pip_off_and_default_config_never_shows_2d_overlay() {
         use gpu_tex::compute_pip_display_rect_for_stage;
 
-        // Default config has PiP OFF and `focus_theater_overlay == true` so:
+        // Default config has PiP OFF and `pip_focus_zoom == true` (ignoring stale v0.1.13
+        // `focus_theater_overlay = false`) so:
         // - PiP OFF -> Focus zooms the real 3D TV with ZERO 2D overlay!
-        // - PiP ON  -> Focus automatically zooms the PiP into Focus Theater (not the 3D TV)!
+        // - PiP ON  -> Focus automatically zooms the PiP into Focus Theater (not the locked 3D TV)!
         let cfg = TvConfig::default();
         assert_eq!(cfg.pip, PipMode::Off);
-        assert!(cfg.focus_theater_overlay);
+        assert!(cfg.pip_focus_zoom);
         assert_eq!(cfg.render_mode, TvRenderMode::WorldShader);
 
         // Entering Focus Mode with default config + PiP OFF produces ZERO 2D PiP / Theater /
         // WorldScreen overlay — player sees the live picture directly on the 3D TV model!
-        assert!(!focus_uses_pip_zoom(cfg.pip, cfg.focus_theater_overlay));
+        assert!(!focus_uses_pip_zoom(cfg.pip, cfg.pip_focus_zoom));
         assert_eq!(
             compute_pip_display_rect_for_stage(cfg.pip, 1.0, 2560.0, 1440.0, 16.0 / 9.0),
             None
@@ -5191,7 +5221,7 @@ mod tests {
         ));
 
         // With ANY of the 5 PiP positions enabled, Focus Mode zooms on the PiP by default
-        // (and users can still opt out via `focus_theater_overlay = false`)!
+        // (and users can still opt out via `pip_focus_zoom = false`)!
         for pip in [
             PipMode::TopLeft,
             PipMode::TopRight,
@@ -5200,14 +5230,96 @@ mod tests {
             PipMode::Center,
         ] {
             assert!(
-                focus_uses_pip_zoom(pip, cfg.focus_theater_overlay),
+                focus_uses_pip_zoom(pip, cfg.pip_focus_zoom),
                 "PiP {pip:?} must zoom into Focus Theater by default when PiP is selected"
             );
             assert!(
                 !focus_uses_pip_zoom(pip, false),
-                "disabling focus_theater_overlay must allow 3D TV focus even with PiP {pip:?}"
+                "disabling pip_focus_zoom must allow 3D TV focus even with PiP {pip:?}"
             );
         }
+    }
+
+    #[test]
+    fn hotel_tv_and_universal_7_shader_tvs_bind_permanent_display_panel_instead_of_glass_coat() {
+        use tv_target::{
+            is_known_tv_model, select_shader_indices_by_role, ShaderRole, MODEL_HOTEL_TV,
+        };
+
+        // Hotel TV (`0x2edb4c399c8bfad6`) is a verified Leonida TV model.
+        assert!(is_known_tv_model(MODEL_HOTEL_TV));
+
+        // 7-shader RAGE9 TV material stack where sh[5] is ONLY dark reflective outer glass
+        // (`GlassCoat`) — previously bound ONLY sh[5] + timeout-prone T10!
+        let glass_only_7sh = [
+            ShaderRole::Casing,
+            ShaderRole::Casing,
+            ShaderRole::Casing,
+            ShaderRole::Casing,
+            ShaderRole::Casing,
+            ShaderRole::GlassCoat,
+            ShaderRole::Casing,
+        ];
+
+        // 1. Hotel TV (`0x2edb4c399c8bfad6`) MUST auto-select sh[2] (permanent front display
+        //    panel that NEVER times out when GTA VI's native TV script turns off T10!).
+        assert_eq!(
+            select_shader_indices_by_role(
+                MODEL_HOTEL_TV,
+                ShaderTarget::AutoScreen,
+                &glass_only_7sh,
+                true
+            ),
+            vec![2]
+        );
+
+        // 2. ANY unknown 7-shader flatscreen TV across Leonida with `GlassCoat` at sh[5] ALSO
+        //    auto-selects sh[2] instead of dark reflective glass sh[5]!
+        assert_eq!(
+            select_shader_indices_by_role(
+                0xCAFE_BABE_1234_5678,
+                ShaderTarget::AutoScreen,
+                &glass_only_7sh,
+                true
+            ),
+            vec![2]
+        );
+
+        // 3. Non-7-shader TV with a widescreen diffuse display panel (`PanelDiffuse`) selects the
+        //    widescreen display panel instead of glass coat alone!
+        let bar_tv_5sh = [
+            ShaderRole::Casing,
+            ShaderRole::PanelDiffuse,
+            ShaderRole::Casing,
+            ShaderRole::GlassCoat,
+            ShaderRole::Casing,
+        ];
+        assert_eq!(
+            select_shader_indices_by_role(
+                0x1122_3344_5566_7788,
+                ShaderTarget::AutoScreen,
+                &bar_tv_5sh,
+                false
+            ),
+            vec![1, 3]
+        );
+
+        // 4. True `ActiveDisplay` (emissive / dynamic RT) takes top priority on arbitrary TVs.
+        let club_tv_4sh = [
+            ShaderRole::Casing,
+            ShaderRole::ActiveDisplay,
+            ShaderRole::GlassCoat,
+            ShaderRole::Casing,
+        ];
+        assert_eq!(
+            select_shader_indices_by_role(
+                0x9988_7766_5544_3322,
+                ShaderTarget::AutoScreen,
+                &club_tv_4sh,
+                false
+            ),
+            vec![1]
+        );
     }
 
     #[test]

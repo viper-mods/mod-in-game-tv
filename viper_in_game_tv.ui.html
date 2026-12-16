@@ -209,10 +209,10 @@
       <label class="switch"><input id="crt_scanlines" type="checkbox"> Retro CRT Scanlines</label>
       <label class="switch"><input id="auto_lock" type="checkbox"> Auto-Lock Nearest TV</label>
       <label class="switch"><input id="auto_power_on" type="checkbox"> Auto Power On at Launch (default Off)</label>
-      <label class="switch"><input id="focus_theater_overlay" type="checkbox"> Focus Theater 2D Overlay (Default ON when PiP is enabled — Focus zooms PiP instead of 3D TV)</label>
+      <label class="switch"><input id="pip_focus_zoom" type="checkbox"> PiP Focus Theater Zoom (Default ON — Focus zooms PiP when PiP is active; never shows when PiP is Off)</label>
     </div>
     <p class="row-desc" style="margin:8px 0 0;">
-      <strong>Focus / Zoom Mode:</strong> when Picture-in-Picture is <strong>Off</strong>, Focus zooms straight onto the real 3D TV screen with zero 2D overlay. When Picture-in-Picture is <strong>On</strong>, Focus zooms the PiP into a centered 88% theater view (disable <code>Focus Theater 2D Overlay</code> if you prefer zooming the 3D TV even while PiP is on).
+      <strong>Focus / Zoom Mode:</strong> when Picture-in-Picture is <strong>Off</strong>, Focus zooms straight onto the real 3D TV screen with zero 2D overlay. When Picture-in-Picture is <strong>On</strong>, Focus zooms the PiP into a centered 88% theater view without moving the 3D camera onto the locked TV (disable <code>PiP Focus Theater Zoom</code> if you prefer zooming the 3D TV even while PiP is on).
     </p>
   </div>
 
@@ -258,7 +258,7 @@
     $('crt_scanlines').checked = m.crt_scanlines === true || m.crt_scanlines === 'true';
     $('auto_lock').checked = m.auto_lock !== false && m.auto_lock !== 'false';
     $('auto_power_on').checked = m.auto_power_on === true || m.auto_power_on === 'true';
-    $('focus_theater_overlay').checked = m.focus_theater_overlay !== false && m.focus_theater_overlay !== 'false';
+    $('pip_focus_zoom').checked = m.pip_focus_zoom !== false && m.pip_focus_zoom !== 'false';
     syncChips();
   }
 
@@ -279,7 +279,7 @@
     next.mod = Object.assign({}, loaded.mod || {}, {
       auto_power_on: $('auto_power_on').checked,
       render_mode: 'shader',
-      focus_theater_overlay: $('focus_theater_overlay').checked,
+      pip_focus_zoom: $('pip_focus_zoom').checked,
       hide_back_of_tv: $('hide_back_of_tv').checked,
       source: $('source').value,
       channel: $('channel').value,

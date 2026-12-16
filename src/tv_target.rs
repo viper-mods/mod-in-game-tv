@@ -27,9 +27,11 @@ pub const POOL_STATIC_PROP: u8 = 12; // Static interior props (CDummyObject)
 
 /// Verified 64-bit model hash of Jason's 55-inch living-room flatscreen TV (`1.25x0.77x0.19m`).
 pub const MODEL_JASON_LIVING_ROOM_TV: u64 = 0x5E89_2915_7760_868E;
+/// Verified 64-bit model hash of the Hotel 7-shader flatscreen TV (`1.73x1.06m`, 7 shaders).
+pub const MODEL_HOTEL_TV: u64 = 0x2EDB_4C39_9C8B_FAD6;
 
 /// Known verified TV model hashes (prioritized before inspecting drawables/shaders).
-pub const KNOWN_TV_MODEL_HASHES: &[u64] = &[MODEL_JASON_LIVING_ROOM_TV];
+pub const KNOWN_TV_MODEL_HASHES: &[u64] = &[MODEL_JASON_LIVING_ROOM_TV, MODEL_HOTEL_TV];
 
 /// Returns `true` if `model_hash` is a verified Leonida TV prop model.
 #[inline]
@@ -223,13 +225,15 @@ impl TvCandidate {
         let w = self.width_m();
         let h = self.height_m();
         let d = self.depth_m();
-        self.model_hash == MODEL_JASON_LIVING_ROOM_TV
+        is_known_tv_model(self.model_hash)
             || (self.has_emissive_companion && w >= h * 1.05 && d <= 0.45)
     }
 
     pub fn short_label(&self) -> String {
         let kind = if self.model_hash == MODEL_JASON_LIVING_ROOM_TV {
             "Jason TV"
+        } else if self.model_hash == MODEL_HOTEL_TV {
+            "Hotel TV"
         } else if self.has_emissive_companion {
             "TV"
         } else {
@@ -730,10 +734,21 @@ impl ShaderTarget {
     }
 }
 
+/// True emissive / dynamic render-target / screen display texture variable hashes.
+pub const ACTIVE_DISPLAY_VAR_HASHES: &[u32] = &[
+    HASH_EMISSIVE_TEXTURE,    // EmissiveTexture (0xAD65ABA5)
+    HASH_EMISSIVE_SCREEN_ALT, // TV emissive screen sampler (0xE5B043D3)
+    HASH_DYNAMIC_RT_TEX,      // Dynamic render target (0x8872DFD6)
+    0x8E0D_63EE,              // EmissiveTex
+    0x7ED3_18C5,              // ScreenTex
+    0xB672_60E6,              // VideoTex
+    0x4546_57CF,              // TvTex
+];
+
 /// Texture variable hashes unique to TV screen / emissive / display-glass shaders (never present
 /// on standard opaque plastic TV casing, stand, or rear-panel materials).
 pub const SCREEN_ONLY_VAR_HASHES: &[u32] = &[
-    HASH_GLASS_SCREEN_A,     // 0x2F4646CF (e.g. Jason's TV front screen glass sh[5])
+    HASH_GLASS_SCREEN_A,     // 0x2F4646CF (e.g. Jason's & Hotel TV outer glass coat sh[5])
     HASH_GLASS_SCREEN_B,     // 0x150EE289
     HASH_EMISSIVE_TEXTURE,   // EmissiveTexture (0xAD65ABA5)
     HASH_EMISSIVE_SCREEN_ALT,// TV emissive screen sampler (0xE5B043D3)
@@ -744,22 +759,48 @@ pub const SCREEN_ONLY_VAR_HASHES: &[u32] = &[
     0x4546_57CF,             // TvTex
 ];
 
-/// Verified live screen-display shader index (`"Shader #2 of 7"`) on Jason's 55" living-room TV
-/// (`0x5e8929157760868e`). `sh[2]` is the actual front display panel (`sh[5]` is the dark
-/// reflective outer glass coat, while `sh[0,1,3,4,6]` are plastic bezel/casing/stand).
+/// Functional material classification of a shader inside a TV prop's `grmShaderGroup`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShaderRole {
+    /// Standard casing, bezel, stand, vents, or rear-panel material.
+    Casing,
+    /// Dark reflective outer glass coat (`HASH_GLASS_SCREEN_A/B` only — stays dark/invisible when
+    /// GTA VI's native TV script turns the vanilla `T10` overlay off!).
+    GlassCoat,
+    /// Diffuse display panel shader whose original texture has widescreen/TV aspect (`w >= 4/3 h`).
+    PanelDiffuse,
+    /// True emissive / dynamic RT / video screen shader.
+    ActiveDisplay,
+}
+
+impl ShaderRole {
+    pub const fn tag(self) -> char {
+        match self {
+            Self::Casing => 'C',
+            Self::GlassCoat => 'G',
+            Self::PanelDiffuse => 'P',
+            Self::ActiveDisplay => 'A',
+        }
+    }
+}
+
+/// Verified live screen-display shader index (`"Shader #2 of 7"`) on 7-shader RAGE9 flatscreen
+/// TVs (`Jason TV #868e` `0x5e8929157760868e`, `Hotel TV #fad6` `0x2edb4c399c8bfad6`, and matching
+/// 7-shader Leonida flatscreens). `sh[2]` is the permanent front display panel (never times out
+/// when GTA VI's native TV script turns off `T10`!), whereas `sh[5]` is dark reflective outer glass.
 pub const JASON_TV_SCREEN_SHADER_IDX: usize = 2;
 
-/// Pure helper that selects which shader indices on a prop should be bound for `target`,
-/// accounting for verified model-specific screen shader indices (e.g. `Shader #2 of 7` on
-/// `Jason TV #868e` `0x5e8929157760868e`) so the display lights up immediately on first lock
-/// with zero manual shader cycling!
-pub fn select_shader_indices_for_model(
+/// Pure shader selector using per-shader [`ShaderRole`] classification so EVERY TV across Leonida
+/// — Jason's TV, the Hotel TV (`0x2edb4c399c8bfad6`), other 7-shader flatscreens, and widescreen
+/// multi-shader TVs — binds its permanent front display panel automatically instead of dark outer
+/// glass `sh[5]` + timeout-prone `T10` alone!
+pub fn select_shader_indices_by_role(
     model_hash: u64,
     target: ShaderTarget,
-    screen_flags: &[bool],
+    roles: &[ShaderRole],
     has_companion: bool,
 ) -> Vec<usize> {
-    let n = screen_flags.len();
+    let n = roles.len();
     match target {
         ShaderTarget::Single(want) => {
             if want < n {
@@ -770,23 +811,94 @@ pub fn select_shader_indices_for_model(
         }
         ShaderTarget::All => (0..n).collect(),
         ShaderTarget::AutoScreen => {
-            if model_hash == MODEL_JASON_LIVING_ROOM_TV && n > JASON_TV_SCREEN_SHADER_IDX {
-                return alloc::vec![JASON_TV_SCREEN_SHADER_IDX];
-            }
-            let screen_only: Vec<usize> = screen_flags
+            let active: Vec<usize> = roles
                 .iter()
                 .enumerate()
-                .filter_map(|(i, &is_screen)| is_screen.then_some(i))
+                .filter_map(|(i, &r)| (r == ShaderRole::ActiveDisplay).then_some(i))
                 .collect();
-            if !screen_only.is_empty() {
-                screen_only
-            } else if has_companion {
+
+            // 1. Verified 7-shader RAGE9 TVs (`Jason TV #868e`, `Hotel TV #fad6`): ALWAYS bind
+            //    `sh[2]` ONLY (leaving the dark reflective outer glass `sh[5]` untouched!) so the
+            //    picture NEVER times out when GTA VI's native TV script turns off `T10`!
+            if (model_hash == MODEL_JASON_LIVING_ROOM_TV || model_hash == MODEL_HOTEL_TV)
+                && n > JASON_TV_SCREEN_SHADER_IDX
+            {
+                return alloc::vec![JASON_TV_SCREEN_SHADER_IDX];
+            }
+
+            // 2. Any TV with explicit emissive / dynamic-RT / screen display shader(s):
+            if !active.is_empty() {
+                return active;
+            }
+
+            let panels: Vec<usize> = roles
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &r)| (r == ShaderRole::PanelDiffuse).then_some(i))
+                .collect();
+            let glass: Vec<usize> = roles
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &r)| (r == ShaderRole::GlassCoat).then_some(i))
+                .collect();
+
+            // 3. Universal 7-shader RAGE9 flatscreen TV pattern: `n == 7` with `GlassCoat` at
+            //    `sh[5]` (matches Jason's TV & Hotel TV material layout!) -> bind `sh[2]` + any
+            //    widescreen `PanelDiffuse` shaders instead of dark reflective glass `sh[5]` alone!
+            if n == 7 && glass.contains(&5) {
+                let mut out = alloc::vec![JASON_TV_SCREEN_SHADER_IDX];
+                for i in panels {
+                    if !out.contains(&i) {
+                        out.push(i);
+                    }
+                }
+                return out;
+            }
+
+            // 4. Other multi-shader TVs with widescreen diffuse display panel textures:
+            if !panels.is_empty() {
+                let mut out = panels;
+                for i in glass {
+                    if !out.contains(&i) {
+                        out.push(i);
+                    }
+                }
+                return out;
+            }
+
+            // 5. Remaining glass-tagged monitors (e.g. simple 2-4 shader monitors where GlassCoat
+            //    is the only tagged screen material):
+            if !glass.is_empty() {
+                return glass;
+            }
+
+            if has_companion {
                 Vec::new()
             } else {
                 (0..n).collect()
             }
         }
     }
+}
+
+/// Compatibility helper that selects shader indices from boolean `screen_flags`.
+pub fn select_shader_indices_for_model(
+    model_hash: u64,
+    target: ShaderTarget,
+    screen_flags: &[bool],
+    has_companion: bool,
+) -> Vec<usize> {
+    let roles: Vec<ShaderRole> = screen_flags
+        .iter()
+        .map(|&is_screen| {
+            if is_screen {
+                ShaderRole::ActiveDisplay
+            } else {
+                ShaderRole::Casing
+            }
+        })
+        .collect();
+    select_shader_indices_by_role(model_hash, target, &roles, has_companion)
 }
 
 /// Pure helper that selects which shader indices on a generic prop should be bound for `target`.
@@ -798,13 +910,56 @@ pub fn select_shader_indices(
     select_shader_indices_for_model(0, target, screen_flags, has_companion)
 }
 
-fn shader_is_screen_material(sh: usize) -> bool {
+/// Inspects a live shader's texture samplers and original diffuse `SgaImageDesc` dimensions to
+/// classify it as [`ShaderRole::ActiveDisplay`], [`ShaderRole::GlassCoat`],
+/// [`ShaderRole::PanelDiffuse`], or [`ShaderRole::Casing`].
+fn classify_shader_role(sh: usize) -> ShaderRole {
     if !plausible(sh) || !is_readable(sh, 0x40) {
-        return false;
+        return ShaderRole::Casing;
     }
-    SCREEN_ONLY_VAR_HASHES
+    if ACTIVE_DISPLAY_VAR_HASHES
         .iter()
         .any(|&vh| shader_var_slot(sh, vh, 0).is_some())
+    {
+        return ShaderRole::ActiveDisplay;
+    }
+    if shader_var_slot(sh, HASH_GLASS_SCREEN_A, 0).is_some()
+        || shader_var_slot(sh, HASH_GLASS_SCREEN_B, 0).is_some()
+    {
+        return ShaderRole::GlassCoat;
+    }
+    if let Some(data) = unsafe { rd::<usize>(sh + nm::SHADER_DATA) } {
+        if plausible(data) {
+            for vh in [nm::HASH_DIFFUSE_TEX, HASH_ALT_DIFFUSE] {
+                if let Some(slot) = shader_var_slot(sh, vh, 0) {
+                    if let Some(slot_addr) = instance_slot_addr(data, slot) {
+                        if is_readable(slot_addr, 8) {
+                            let view = instance_get_texture_view(data, slot);
+                            if view_is_widescreen_panel(view) {
+                                return ShaderRole::PanelDiffuse;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ShaderRole::Casing
+}
+
+/// Returns `true` if `view` points to a non-square widescreen/TV-aspect texture (`w >= 128`,
+/// `h >= 64`, aspect `>= 4:3`, e.g. `512×256`, `1024×512`, `640×360`).
+fn view_is_widescreen_panel(view: usize) -> bool {
+    if !plausible(view) || !is_readable(view, 0x18) {
+        return false;
+    }
+    let img = unsafe { core::ptr::read_unaligned((view + 0x08) as *const usize) };
+    if !plausible(img) || !is_readable(img, 0x48) {
+        return false;
+    }
+    let w = unsafe { core::ptr::read_unaligned((img + 0x38) as *const u16) } as u32;
+    let h = unsafe { core::ptr::read_unaligned((img + 0x3A) as *const u16) } as u32;
+    w >= 128 && h >= 64 && w * 3 >= h * 4 && w <= h * 3
 }
 
 /// Saved original shader sampler slot with streaming-ref preservation for crash-free updates/restore.
@@ -1278,9 +1433,10 @@ impl ActiveTvBinding {
                         }
                     }
                 }
+                let role_tag = classify_shader_role(sh).tag();
                 let _ = core::fmt::Write::write_fmt(
                     out,
-                    format_args!(" [sh{si}:{tex_s} | p={param_cnt}{param_sample}]"),
+                    format_args!(" [sh{si}({role_tag}):{tex_s} | p={param_cnt}{param_sample}]"),
                 );
             }
             out.push(' ');
@@ -1531,11 +1687,11 @@ fn bind_entity_shaders(
     if shaders.is_empty() {
         return;
     }
-    let screen_flags: Vec<bool> = shaders
+    let roles: Vec<ShaderRole> = shaders
         .iter()
-        .map(|&sh| shader_is_screen_material(sh))
+        .map(|&sh| classify_shader_role(sh))
         .collect();
-    let chosen = select_shader_indices_for_model(model_hash, target, &screen_flags, has_companion);
+    let chosen = select_shader_indices_by_role(model_hash, target, &roles, has_companion);
     for si in chosen {
         let sh = shaders[si];
         if !plausible(sh) || !is_readable(sh, 0x40) {
@@ -2173,8 +2329,8 @@ pub fn score_tv_candidate(inp: TvScoreInput) -> f32 {
     let mut score = 0.0f32;
     let aspect = width / height.max(0.01);
 
-    // Verified known Leonida TV model hash bonus.
-    if inp.model_hash == MODEL_JASON_LIVING_ROOM_TV {
+    // Verified known Leonida TV model hash bonus (`Jason TV #868e`, `Hotel TV #fad6`, etc.).
+    if is_known_tv_model(inp.model_hash) {
         score += 180.0;
     }
 
@@ -2185,7 +2341,7 @@ pub fn score_tv_candidate(inp: TvScoreInput) -> f32 {
 
     // Strongly penalize tall portrait props (floor lamps, doorways, pillars, cabinets).
     let is_portrait = aspect < 0.95;
-    if is_portrait && inp.model_hash != MODEL_JASON_LIVING_ROOM_TV {
+    if is_portrait && !is_known_tv_model(inp.model_hash) {
         score -= 220.0;
     }
 
