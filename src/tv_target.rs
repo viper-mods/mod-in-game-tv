@@ -282,12 +282,11 @@ impl TvRenderMode {
         }
     }
 
-    pub fn parse(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "focus_crisp" | "focus" | "focus_overlay" => Self::FocusCrisp,
-            // Legacy `"crisp"` from v0.1.10 cleanly migrates back to the true 3D TV model!
-            _ => Self::WorldShader,
-        }
+    pub fn parse(_s: &str) -> Self {
+        // Legacy `"crisp"` (v0.1.10) and `"focus_crisp"` (v0.1.11–v0.1.12) both cleanly migrate to
+        // the true 3D TV model so Focus / Zoom Mode NEVER draws an unexpected 2D overlay on top of
+        // the 3D TV when PiP is off!
+        Self::WorldShader
     }
 
     pub const fn next(self) -> Self {
