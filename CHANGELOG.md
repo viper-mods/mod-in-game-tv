@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.1.17
+
+- **True Foreground Menus Above Live Background PiP (`DRAW_LIST` Native Z-Ordering + Optional Dim Overlay)**:
+  - Discovered the exact Scaleform z-order mechanism in GTA VI 1.0.2.1 (`g::DRAW_LIST` ascending `mc::ORDER`): VIper Mod Menus render at `ORDER_ON_TOP = 0x4000_0000`, GTA VI's native Pause Menu / Map renders below `~1_000_012`, and `ImageRuntime` (`viper_images_<slot>`) also registered at `0x4000_0000` (causing it to paint over menus).
+  - Re-orders `in-game-tv`'s own `viper_images_<slot>` `MovieComponent` cleanly inside `g::DRAW_LIST` under `g::DRAW_LIST_LOCK`:
+    - **Gameplay & VIper Mod Menus (`!focus_mode`)**: `0x3FFF_F000` (`ORDER_PIP_BELOW_VIPER_MENUS`) — strictly ABOVE gameplay HUD and strictly **BELOW** every VIper Mod Menu (`0x4000_0000`), so menus render natively in the foreground directly on top of the live playing PiP window (and you can watch PiP reposition/resize live behind the menu!).
+    - **GTA VI Pause Menu / Map (`!focus_mode`)**: `0` (`ORDER_PIP_BELOW_PAUSE_MENU`) — strictly **BELOW** GTA VI's native Pause Menu & Map!
+    - **Focus Mode (`focus_mode`)**: `0x4000_0001` (`ORDER_PIP_FOCUS`) — jumps cleanly back on top for Focus Theater Zoom!
+  - Added **`PiP Behind Menus`** setting (`Dimmed (Background)` default with a crisp ~57% dark scrim `TV_PIP_MENU_DIM_ID` over ONLY the PiP rect for maximum menu readability at 0 ms CPU cost & zero impact on the 3D TV, `Full Brightness (Background)`, or `Hide While Menu Open`) in both the in-game menu and `viper_in_game_tv.ui.html`.
+
 ## v0.1.16
 
 - **Fixed: Menus Are Never Covered or Cut Off by PiP Windows (Unless in Focus Mode)**:

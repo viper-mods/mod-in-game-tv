@@ -40,8 +40,10 @@ use viper_rt::win32;
 use capture::{should_trigger_capture_stall, CaptureMethod, CapturedFrame, WindowCapturer, WindowEntry};
 use channels::BroadcastChannel;
 use gpu_tex::{
-    build_hdr_fp16_lut, ease_out_cubic, AspectMode, BlitParams, EmissiveGlow, PipMode, Resolution,
-    TvGpuSurface, BRIGHTNESS_DEFAULT, BRIGHTNESS_MAX, BRIGHTNESS_MIN, PIP_ZOOM_ANIM_MS,
+    build_hdr_fp16_lut, ease_out_cubic, set_pip_image_draw_order, AspectMode, BlitParams,
+    EmissiveGlow, PipBehindMenu, PipMode, Resolution, TvGpuSurface, BRIGHTNESS_DEFAULT,
+    BRIGHTNESS_MAX, BRIGHTNESS_MIN, ORDER_PIP_BELOW_PAUSE_MENU, ORDER_PIP_BELOW_VIPER_MENUS,
+    ORDER_PIP_FOCUS, PIP_ZOOM_ANIM_MS,
 };
 use media::{MediaKind, MediaLibrary};
 use tv_target::{
@@ -114,18 +116,84 @@ pub const fn should_show_focus_crisp_overlay(
     false
 }
 
-/// Pure decision helper: VIper's `ImageRuntime` (`Game::show_image`) composites in Scaleform
-/// scene `slot + 0x100` — ABOVE VIper's Mod Menu (`slot`) and GTA VI's native Pause Menu / Map.
-/// To ensure menus ALWAYS remain crisp and unobstructed (never cut off by a PiP window!), PiP
-/// cleanly yields (hides instantaneously and restores on the exact frame the menu closes) whenever
-/// ANY VIper mod menu OR GTA VI's pause/map menu is open — UNLESS Focus Mode is active!
+/// Resolved Scaleform z-order, visibility, and dimming state for PiP relative to menus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PipMenuState {
+    /// Target Scaleform `DRAW_LIST` `ORDER` for `viper_images_<slot>`:
+    /// - `ORDER_PIP_FOCUS` (`0x4000_0001`) in Focus Mode (above everything)
+    /// - `ORDER_PIP_BELOW_VIPER_MENUS` (`0x3FFF_F000`) during gameplay & VIper menus (above HUD,
+    ///   strictly below VIper Mod Menus at `0x4000_0000`!)
+    /// - `ORDER_PIP_BELOW_PAUSE_MENU` (`0`) when GTA VI's native Pause Menu / Map (`~1_000_012`)
+    ///   is open!
+    pub draw_order: i32,
+    /// Whether PiP stays visibly playing (`true` for `Dimmed`/`Full` behind menus & Focus Mode;
+    /// `false` only when `PipBehindMenu::Hide` and a menu is open outside Focus Mode).
+    pub visible: bool,
+    /// Whether to apply the ~57% dim scrim over ONLY the PiP rect while menus sit in foreground.
+    pub dimmed: bool,
+}
+
+/// Computes the exact native Scaleform z-order, visibility, and dim state for PiP!
+///
+/// Outside Focus Mode, VIper Mod Menus (`0x4000_0000`) and GTA VI's native Pause Menu (`~1_000_012`)
+/// ALWAYS render in the **foreground** strictly ABOVE PiP (`0x3FFF_F000` / `0`), while PiP stays
+/// visibly playing in the background (dimmed by default, full brightness, or hidden per
+/// [`PipBehindMenu`]).
+#[inline]
+pub const fn compute_pip_menu_state(
+    focus_mode: bool,
+    any_viper_menu_open: bool,
+    game_paused: bool,
+    mode: PipBehindMenu,
+) -> PipMenuState {
+    if focus_mode {
+        return PipMenuState {
+            draw_order: ORDER_PIP_FOCUS,
+            visible: true,
+            dimmed: false,
+        };
+    }
+    let draw_order = if game_paused {
+        ORDER_PIP_BELOW_PAUSE_MENU
+    } else {
+        ORDER_PIP_BELOW_VIPER_MENUS
+    };
+    let menu_open = any_viper_menu_open || game_paused;
+    if !menu_open {
+        return PipMenuState {
+            draw_order,
+            visible: true,
+            dimmed: false,
+        };
+    }
+    match mode {
+        PipBehindMenu::Dimmed => PipMenuState {
+            draw_order,
+            visible: true,
+            dimmed: true,
+        },
+        PipBehindMenu::Full => PipMenuState {
+            draw_order,
+            visible: true,
+            dimmed: false,
+        },
+        PipBehindMenu::Hide => PipMenuState {
+            draw_order,
+            visible: false,
+            dimmed: false,
+        },
+    }
+}
+
+/// Pure decision helper: whether PiP should yield/hide when `PipBehindMenu::Hide` is active.
 #[inline]
 pub const fn should_yield_pip_for_menu(
     focus_mode: bool,
     any_viper_menu_open: bool,
     game_paused: bool,
 ) -> bool {
-    !focus_mode && (any_viper_menu_open || game_paused)
+    !compute_pip_menu_state(focus_mode, any_viper_menu_open, game_paused, PipBehindMenu::Hide)
+        .visible
 }
 
 /// Duration (ms) GTA VI's `GET_GAME_TIMER` must stand still before treating the native Pause Menu
@@ -622,6 +690,9 @@ pub struct TvConfig {
     /// Persisted under clean key `"pip_focus_zoom"` (ignoring stale v0.1.13
     /// `focus_theater_overlay = false` entries). NEVER activates when PiP is Off!
     pub pip_focus_zoom: bool,
+    /// How PiP behaves behind open menus outside Focus Mode (default `Dimmed`: menus render in
+    /// the foreground while PiP stays visibly playing dimmed in the background!).
+    pub pip_behind_menu: PipBehindMenu,
     pub hide_back_of_tv: bool,
     pub emissive_glow: EmissiveGlow,
     pub source: TvSource,
@@ -645,6 +716,7 @@ impl Default for TvConfig {
             auto_power_on: false,
             render_mode: TvRenderMode::WorldShader,
             pip_focus_zoom: true,
+            pip_behind_menu: PipBehindMenu::Dimmed,
             hide_back_of_tv: true,
             emissive_glow: EmissiveGlow::Vivid,
             source: TvSource::Channel,
@@ -678,6 +750,9 @@ impl TvConfig {
         // `focus_theater_overlay = false` so users upgrading immediately get PiP Focus Zoom!).
         if let Some(v) = s.get_bool("pip_focus_zoom") {
             c.pip_focus_zoom = v;
+        }
+        if let Some(v) = s.get("pip_behind_menu") {
+            c.pip_behind_menu = PipBehindMenu::parse(&v);
         }
         if let Some(v) = s.get_bool("hide_back_of_tv") {
             c.hide_back_of_tv = v;
@@ -732,6 +807,7 @@ impl TvConfig {
         let _ = s.set("auto_power_on", self.auto_power_on);
         let _ = s.set("render_mode", self.render_mode.key());
         let _ = s.set("pip_focus_zoom", self.pip_focus_zoom);
+        let _ = s.set("pip_behind_menu", self.pip_behind_menu.key());
         let _ = s.set("hide_back_of_tv", self.hide_back_of_tv);
         let _ = s.set("emissive_glow", self.emissive_glow.key());
         let _ = s.set("source", self.source.key());
@@ -807,7 +883,8 @@ struct TvState {
     pip_zoom_start_ms: u64,
     pip_zoom_cur: f32,
     own_menu_open: bool,
-    pip_yielded_for_menu: bool,
+    pip_menu_state: PipMenuState,
+    last_applied_pip_order: Option<i32>,
     pause_watch: GamePauseWatch,
     focus_exit: FocusExitDetector,
     focus_exit_grace_until_ms: u64,
@@ -875,7 +952,12 @@ impl TvState {
             pip_zoom_start_ms: 0,
             pip_zoom_cur: 0.0,
             own_menu_open: false,
-            pip_yielded_for_menu: false,
+            pip_menu_state: PipMenuState {
+                draw_order: ORDER_PIP_BELOW_VIPER_MENUS,
+                visible: true,
+                dimmed: false,
+            },
+            last_applied_pip_order: None,
             pause_watch: GamePauseWatch::default(),
             focus_exit: FocusExitDetector::default(),
             focus_exit_grace_until_ms: 0,
@@ -1001,12 +1083,26 @@ impl TvState {
     }
 
     fn sync_pip_now(&mut self, g: &Game<'_>, active: bool, zoom_t: f32) {
-        let show = active && !self.pip_yielded_for_menu;
+        let show = active && self.pip_menu_state.visible;
+        let dim = show && self.pip_menu_state.dimmed;
         let (ui_w, ui_h) = current_ui_stage_size();
         let aspect = self.active_pip_aspect();
-        let _ = self
-            .surface
-            .sync_pip_sized(g, self.cfg.pip, show, zoom_t, ui_w, ui_h, aspect);
+        let _ = self.surface.sync_pip_sized(
+            g,
+            self.cfg.pip,
+            show,
+            zoom_t,
+            ui_w,
+            ui_h,
+            aspect,
+            dim,
+        );
+        if show && self.cfg.pip != PipMode::Off {
+            let want = self.pip_menu_state.draw_order;
+            if self.last_applied_pip_order != Some(want) && set_pip_image_draw_order(want) {
+                self.last_applied_pip_order = Some(want);
+            }
+        }
     }
 
     fn active_tv_front_image(&self) -> usize {
@@ -1729,7 +1825,8 @@ impl TvState {
         let now = sys::now_ms();
         self.focus_mode = true;
         self.own_menu_open = false;
-        self.pip_yielded_for_menu = false;
+        self.pip_menu_state =
+            compute_pip_menu_state(true, false, false, self.cfg.pip_behind_menu);
         self.focus_exit_grace_until_ms = 0;
         self.focus_exit_grace_cap_ms = 0;
         let esc_down = win32::async_key_down(0x1B);
@@ -2177,19 +2274,25 @@ impl TvState {
             self.capturer.set_effective_fps(target_fps);
         }
 
-        // Menu-above-PiP yield gate: because VIper's `ImageRuntime` (`show_image`) composites in
-        // Scaleform scene `slot + 0x100` above VIper's Mod Menu (`slot`) and GTA VI's native Pause
-        // Menu / Map, automatically hide PiP while ANY VIper menu or GTA VI pause menu is open
-        // (unless in Focus Mode!) and restore PiP instantaneously on the exact frame it closes!
+        // Native Scaleform `DRAW_LIST` z-ordering + smooth dim scrim for PiP behind menus:
+        // - Normal / VIper Menus open (`!focus_mode`): PiP sits at `ORDER_PIP_BELOW_VIPER_MENUS`
+        //   (`0x3FFF_F000`) — strictly BELOW every VIper Mod Menu (`0x4000_0000`)!
+        // - GTA VI Pause Menu / Map open (`!focus_mode`): PiP sits at `ORDER_PIP_BELOW_PAUSE_MENU`
+        //   (`0`) — strictly BELOW GTA VI's native Pause Menu (`~1_000_012`)!
+        // - Focus Mode (`focus_mode`): PiP jumps to `ORDER_PIP_FOCUS` (`0x4000_0001`) on top!
         let game_paused = self.pause_watch.update(read_game_timer_ms(g), now);
         let menu_open_now = self.own_menu_open || any_viper_menu_open(now);
-        let yield_pip = should_yield_pip_for_menu(self.focus_mode, menu_open_now, game_paused);
-        let yield_changed = yield_pip != self.pip_yielded_for_menu;
-        self.pip_yielded_for_menu = yield_pip;
+        let next_pip_state = compute_pip_menu_state(
+            self.focus_mode,
+            menu_open_now,
+            game_paused,
+            self.cfg.pip_behind_menu,
+        );
+        let pip_state_changed = next_pip_state != self.pip_menu_state;
+        self.pip_menu_state = next_pip_state;
 
-        // Drive smooth 60 FPS PiP Focus Zoom animation ONLY when PiP is active AND opt-in
-        // `pip_focus_zoom` is driving a zoom transition. When PiP is Off (or yielded for a menu),
-        // guarantee NO 2D PiP / Theater overlay covers the screen!
+        // Drive smooth 60 FPS PiP Focus Zoom animation ONLY when PiP is active AND `pip_focus_zoom`
+        // is driving a zoom transition.
         if !pip_active {
             self.pip_zoom_from = 0.0;
             self.pip_zoom_cur = 0.0;
@@ -2202,12 +2305,21 @@ impl TvState {
             (0.0, false)
         };
         if pip_active {
-            if yield_pip {
-                if yield_changed {
+            if !next_pip_state.visible {
+                if pip_state_changed {
                     self.surface.hide_pip(g);
                 }
-            } else if yield_changed || pip_animating {
-                self.sync_pip_now(g, true, pip_zoom);
+            } else {
+                // Keep retrying draw-order registration until ImageRuntime's MovieComponent
+                // appears in `DRAW_LIST` (~1 frame after first show_image), then 0 ns steady-state!
+                if self.last_applied_pip_order != Some(next_pip_state.draw_order)
+                    && set_pip_image_draw_order(next_pip_state.draw_order)
+                {
+                    self.last_applied_pip_order = Some(next_pip_state.draw_order);
+                }
+                if pip_state_changed || pip_animating {
+                    self.sync_pip_now(g, true, pip_zoom);
+                }
             }
         }
 
@@ -2957,6 +3069,9 @@ impl TvMenu {
                     .description("Automatically power the TV on when GTA VI loads (OFF by default for 0 FPS overhead)."),
                 Row::toggle("PiP Focus Theater Zoom", s.cfg.pip_focus_zoom)
                     .description("Default ON: when PiP is active, Focus zooms the PiP into an 88% Theater view instead of the locked 3D TV. Never shows when PiP is Off!"),
+                Row::action("PiP Behind Menus")
+                    .detail(s.cfg.pip_behind_menu.label())
+                    .description("Menus always render in foreground above PiP (unless in Focus Mode): choose Dimmed background (default), Full Brightness, or Hide."),
             ],
         )
     }
@@ -2994,10 +3109,18 @@ impl MenuHandler for TvMenu {
             if s.tv_power && s.candidates.is_empty() {
                 s.refresh_candidates(g);
             }
-            // Hide PiP immediately BEFORE the menu's first frame so menus are never cut off!
+            // Immediately place PiP into background layer behind the menu + apply Dimmed/Full/Hide!
             s.own_menu_open = true;
-            s.pip_yielded_for_menu = true;
-            s.surface.hide_pip(g);
+            s.pip_menu_state =
+                compute_pip_menu_state(false, true, false, s.cfg.pip_behind_menu);
+            if s.tv_power && s.cfg.pip != PipMode::Off {
+                if !s.pip_menu_state.visible {
+                    s.surface.hide_pip(g);
+                } else {
+                    let z = s.pip_zoom_cur;
+                    s.sync_pip_now(g, true, z);
+                }
+            }
         }
         Ok(self.main_page())
     }
@@ -3018,13 +3141,14 @@ impl MenuHandler for TvMenu {
                 let mut s = self.0.borrow_mut();
                 s.own_menu_open = false;
                 let now = sys::now_ms();
-                let still_yield = should_yield_pip_for_menu(
+                let next_state = compute_pip_menu_state(
                     s.focus_mode,
                     any_viper_menu_open(now),
                     false,
+                    s.cfg.pip_behind_menu,
                 );
-                s.pip_yielded_for_menu = still_yield;
-                if !still_yield && s.tv_power && s.cfg.pip != PipMode::Off {
+                s.pip_menu_state = next_state;
+                if s.tv_power && s.cfg.pip != PipMode::Off {
                     let z = s.pip_zoom_cur;
                     s.sync_pip_now(g, true, z);
                 }
@@ -3509,6 +3633,28 @@ impl MenuHandler for TvMenu {
                         pip.label()
                     };
                     let _ = g.notify(&format!("Picture-in-Picture: {label}"));
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_PICTURE, 11) => {
+                    let label = {
+                        let mut s = self.0.borrow_mut();
+                        s.cfg.pip_behind_menu = s.cfg.pip_behind_menu.next();
+                        s.cfg.save_to_settings(g);
+                        let now = sys::now_ms();
+                        let menu_open = s.own_menu_open || any_viper_menu_open(now);
+                        s.pip_menu_state = compute_pip_menu_state(
+                            s.focus_mode,
+                            menu_open,
+                            false,
+                            s.cfg.pip_behind_menu,
+                        );
+                        if s.tv_power && s.cfg.pip != PipMode::Off {
+                            let z = s.pip_zoom_cur;
+                            s.sync_pip_now(g, true, z);
+                        }
+                        s.cfg.pip_behind_menu.label()
+                    };
+                    let _ = g.notify(&format!("PiP Behind Menus: {label}"));
                     self.refresh_current_page(menu);
                 }
                 _ => {}
@@ -5522,29 +5668,102 @@ mod tests {
     }
 
     #[test]
-    fn menus_yield_pip_unless_in_focus_mode_and_pause_watch_detects_pause_menu() {
-        // Outside Focus Mode (`focus_mode = false`):
-        // - No menu & unpaused -> PiP stays visible!
-        assert!(!should_yield_pip_for_menu(false, false, false));
-        // - Any VIper mod menu open -> PiP yields so the menu is never cut off!
-        assert!(should_yield_pip_for_menu(false, true, false));
-        // - GTA VI native Pause Menu / Map open -> PiP yields cleanly!
-        assert!(should_yield_pip_for_menu(false, false, true));
-        assert!(should_yield_pip_for_menu(false, true, true));
+    fn menus_render_in_foreground_above_pip_with_dimmed_full_hide_and_focus_top() {
+        use viper_rt::layout::game::movie_component as mc;
 
-        // Inside Focus Mode (`focus_mode = true`): PiP Focus Theater NEVER yields!
-        assert!(!should_yield_pip_for_menu(true, false, false));
-        assert!(!should_yield_pip_for_menu(true, true, false));
-        assert!(!should_yield_pip_for_menu(true, false, true));
+        // Default mode is `PipBehindMenu::Dimmed` (live PiP in background behind menus + dim scrim!).
+        assert_eq!(TvConfig::default().pip_behind_menu, PipBehindMenu::Dimmed);
+        assert_eq!(PipBehindMenu::parse("dimmed"), PipBehindMenu::Dimmed);
+        assert_eq!(PipBehindMenu::parse("full"), PipBehindMenu::Full);
+        assert_eq!(PipBehindMenu::parse("hide"), PipBehindMenu::Hide);
+        assert_eq!(PipBehindMenu::Dimmed.next(), PipBehindMenu::Full);
+        assert_eq!(PipBehindMenu::Full.next(), PipBehindMenu::Hide);
+        assert_eq!(PipBehindMenu::Hide.next(), PipBehindMenu::Dimmed);
+
+        // Verify strict Scaleform DRAW_LIST z-ordering hierarchy:
+        // ORDER_PIP_BELOW_PAUSE_MENU (0) < Pause Menu (~1_000_012) < ORDER_PIP_BELOW_VIPER_MENUS
+        // (0x3FFF_F000) < VIper Mod Menus (0x4000_0000) < ORDER_PIP_FOCUS (0x4000_0001)!
+        assert!(ORDER_PIP_BELOW_PAUSE_MENU < 1_000_000);
+        assert!(ORDER_PIP_BELOW_VIPER_MENUS > 1_000_012);
+        assert!(ORDER_PIP_BELOW_VIPER_MENUS < mc::ORDER_ON_TOP);
+        assert!(ORDER_PIP_FOCUS > mc::ORDER_ON_TOP);
+
+        // 1. Gameplay (no menu, not paused): PiP sits below VIper menus, visible, NOT dimmed!
+        let gp = compute_pip_menu_state(false, false, false, PipBehindMenu::Dimmed);
+        assert_eq!(
+            gp,
+            PipMenuState {
+                draw_order: ORDER_PIP_BELOW_VIPER_MENUS,
+                visible: true,
+                dimmed: false,
+            }
+        );
+
+        // 2. VIper Mod Menu open (`!focus_mode`):
+        //    - Dimmed: stays visibly playing behind menu (`< ORDER_ON_TOP`) WITH dim scrim!
+        //    - Full: stays visibly playing behind menu at 100% brightness (no dim scrim)!
+        //    - Hide: cleanly hidden while menu is open!
+        assert_eq!(
+            compute_pip_menu_state(false, true, false, PipBehindMenu::Dimmed),
+            PipMenuState {
+                draw_order: ORDER_PIP_BELOW_VIPER_MENUS,
+                visible: true,
+                dimmed: true,
+            }
+        );
+        assert_eq!(
+            compute_pip_menu_state(false, true, false, PipBehindMenu::Full),
+            PipMenuState {
+                draw_order: ORDER_PIP_BELOW_VIPER_MENUS,
+                visible: true,
+                dimmed: false,
+            }
+        );
+        assert_eq!(
+            compute_pip_menu_state(false, true, false, PipBehindMenu::Hide),
+            PipMenuState {
+                draw_order: ORDER_PIP_BELOW_VIPER_MENUS,
+                visible: false,
+                dimmed: false,
+            }
+        );
+
+        // 3. GTA VI native Pause Menu / Map open (`!focus_mode`): drops to `ORDER_PIP_BELOW_PAUSE_MENU`!
+        assert_eq!(
+            compute_pip_menu_state(false, false, true, PipBehindMenu::Dimmed),
+            PipMenuState {
+                draw_order: ORDER_PIP_BELOW_PAUSE_MENU,
+                visible: true,
+                dimmed: true,
+            }
+        );
+
+        // 4. Focus Mode (`focus_mode = true`): ALWAYS jumps to `ORDER_PIP_FOCUS` on top, visible,
+        //    undimmed — regardless of `PipBehindMenu`!
+        for mode in [PipBehindMenu::Dimmed, PipBehindMenu::Full, PipBehindMenu::Hide] {
+            assert_eq!(
+                compute_pip_menu_state(true, true, true, mode),
+                PipMenuState {
+                    draw_order: ORDER_PIP_FOCUS,
+                    visible: true,
+                    dimmed: false,
+                }
+            );
+        }
+
+        // Legacy compatibility helper (`Hide` mode):
+        assert!(!should_yield_pip_for_menu(false, false, false));
+        assert!(should_yield_pip_for_menu(false, true, false));
+        assert!(should_yield_pip_for_menu(false, false, true));
         assert!(!should_yield_pip_for_menu(true, true, true));
 
         // `GamePauseWatch` detects GTA VI's native pause menu after 300 ms of frozen game timer
         // and clears immediately the frame the game timer advances again!
         let mut pw = GamePauseWatch::default();
         assert!(!pw.update(10_000, 1_000));
-        assert!(!pw.update(10_016, 1_016)); // advancing -> unpaused
-        assert!(!pw.update(10_016, 1_200)); // still < 300 ms
-        assert!(pw.update(10_016, 1_316)); // frozen >= 300 ms -> paused!
-        assert!(!pw.update(10_032, 1_332)); // resumed -> unpaused immediately!
+        assert!(!pw.update(10_016, 1_016));
+        assert!(!pw.update(10_016, 1_200));
+        assert!(pw.update(10_016, 1_316));
+        assert!(!pw.update(10_032, 1_332));
     }
 }
