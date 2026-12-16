@@ -114,6 +114,67 @@ pub const fn should_show_focus_crisp_overlay(
     false
 }
 
+/// Pure decision helper: VIper's `ImageRuntime` (`Game::show_image`) composites in Scaleform
+/// scene `slot + 0x100` — ABOVE VIper's Mod Menu (`slot`) and GTA VI's native Pause Menu / Map.
+/// To ensure menus ALWAYS remain crisp and unobstructed (never cut off by a PiP window!), PiP
+/// cleanly yields (hides instantaneously and restores on the exact frame the menu closes) whenever
+/// ANY VIper mod menu OR GTA VI's pause/map menu is open — UNLESS Focus Mode is active!
+#[inline]
+pub const fn should_yield_pip_for_menu(
+    focus_mode: bool,
+    any_viper_menu_open: bool,
+    game_paused: bool,
+) -> bool {
+    !focus_mode && (any_viper_menu_open || game_paused)
+}
+
+/// Duration (ms) GTA VI's `GET_GAME_TIMER` must stand still before treating the native Pause Menu
+/// / Map / Settings screen as open (matches `viper::speech::render::PauseWatch`).
+pub const GAME_PAUSE_DETECT_MS: u64 = 300;
+
+/// Lightweight pause-menu detector watching `GET_GAME_TIMER` (which freezes while GTA VI's native
+/// Pause Menu, Map, or Settings screen is open).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GamePauseWatch {
+    last_game_ms: Option<u32>,
+    still_since_ms: u64,
+}
+
+impl GamePauseWatch {
+    pub fn update(&mut self, game_ms: u32, now_ms: u64) -> bool {
+        if self.last_game_ms != Some(game_ms) {
+            self.last_game_ms = Some(game_ms);
+            self.still_since_ms = now_ms;
+            return false;
+        }
+        now_ms.saturating_sub(self.still_since_ms) >= GAME_PAUSE_DETECT_MS
+    }
+}
+
+#[cfg(not(test))]
+#[inline]
+fn any_viper_menu_open(now_ms: u64) -> bool {
+    viper_rt::bus::any_menu_blocking(now_ms)
+}
+
+#[cfg(test)]
+#[inline]
+fn any_viper_menu_open(_now_ms: u64) -> bool {
+    false
+}
+
+#[cfg(not(test))]
+#[inline]
+fn read_game_timer_ms(g: &Game<'_>) -> u32 {
+    viper::commands::game_timer(g)
+}
+
+#[cfg(test)]
+#[inline]
+fn read_game_timer_ms(_g: &Game<'_>) -> u32 {
+    0
+}
+
 #[cfg(not(test))]
 fn current_ui_stage_size() -> (f32, f32) {
     // SAFETY: called inside VIper's home-thread tick hook.
@@ -745,6 +806,9 @@ struct TvState {
     pip_zoom_target: f32,
     pip_zoom_start_ms: u64,
     pip_zoom_cur: f32,
+    own_menu_open: bool,
+    pip_yielded_for_menu: bool,
+    pause_watch: GamePauseWatch,
     focus_exit: FocusExitDetector,
     focus_exit_grace_until_ms: u64,
     focus_exit_grace_cap_ms: u64,
@@ -810,6 +874,9 @@ impl TvState {
             pip_zoom_target: 0.0,
             pip_zoom_start_ms: 0,
             pip_zoom_cur: 0.0,
+            own_menu_open: false,
+            pip_yielded_for_menu: false,
+            pause_watch: GamePauseWatch::default(),
             focus_exit: FocusExitDetector::default(),
             focus_exit_grace_until_ms: 0,
             focus_exit_grace_cap_ms: 0,
@@ -934,11 +1001,12 @@ impl TvState {
     }
 
     fn sync_pip_now(&mut self, g: &Game<'_>, active: bool, zoom_t: f32) {
+        let show = active && !self.pip_yielded_for_menu;
         let (ui_w, ui_h) = current_ui_stage_size();
         let aspect = self.active_pip_aspect();
         let _ = self
             .surface
-            .sync_pip_sized(g, self.cfg.pip, active, zoom_t, ui_w, ui_h, aspect);
+            .sync_pip_sized(g, self.cfg.pip, show, zoom_t, ui_w, ui_h, aspect);
     }
 
     fn active_tv_front_image(&self) -> usize {
@@ -1660,6 +1728,8 @@ impl TvState {
     fn enter_focus(&mut self, g: &Game<'_>) {
         let now = sys::now_ms();
         self.focus_mode = true;
+        self.own_menu_open = false;
+        self.pip_yielded_for_menu = false;
         self.focus_exit_grace_until_ms = 0;
         self.focus_exit_grace_cap_ms = 0;
         let esc_down = win32::async_key_down(0x1B);
@@ -2107,9 +2177,19 @@ impl TvState {
             self.capturer.set_effective_fps(target_fps);
         }
 
+        // Menu-above-PiP yield gate: because VIper's `ImageRuntime` (`show_image`) composites in
+        // Scaleform scene `slot + 0x100` above VIper's Mod Menu (`slot`) and GTA VI's native Pause
+        // Menu / Map, automatically hide PiP while ANY VIper menu or GTA VI pause menu is open
+        // (unless in Focus Mode!) and restore PiP instantaneously on the exact frame it closes!
+        let game_paused = self.pause_watch.update(read_game_timer_ms(g), now);
+        let menu_open_now = self.own_menu_open || any_viper_menu_open(now);
+        let yield_pip = should_yield_pip_for_menu(self.focus_mode, menu_open_now, game_paused);
+        let yield_changed = yield_pip != self.pip_yielded_for_menu;
+        self.pip_yielded_for_menu = yield_pip;
+
         // Drive smooth 60 FPS PiP Focus Zoom animation ONLY when PiP is active AND opt-in
-        // `focus_theater_overlay` is driving a zoom transition. When PiP is Off, force zoom to 0
-        // and guarantee NO 2D PiP / Theater overlay is visible!
+        // `pip_focus_zoom` is driving a zoom transition. When PiP is Off (or yielded for a menu),
+        // guarantee NO 2D PiP / Theater overlay covers the screen!
         if !pip_active {
             self.pip_zoom_from = 0.0;
             self.pip_zoom_cur = 0.0;
@@ -2121,8 +2201,14 @@ impl TvState {
         } else {
             (0.0, false)
         };
-        if pip_active && pip_animating {
-            self.sync_pip_now(g, true, pip_zoom);
+        if pip_active {
+            if yield_pip {
+                if yield_changed {
+                    self.surface.hide_pip(g);
+                }
+            } else if yield_changed || pip_animating {
+                self.sync_pip_now(g, true, pip_zoom);
+            }
         }
 
         // Front-Only Back-of-TV Gating for the 3D TV model:
@@ -2908,6 +2994,10 @@ impl MenuHandler for TvMenu {
             if s.tv_power && s.candidates.is_empty() {
                 s.refresh_candidates(g);
             }
+            // Hide PiP immediately BEFORE the menu's first frame so menus are never cut off!
+            s.own_menu_open = true;
+            s.pip_yielded_for_menu = true;
+            s.surface.hide_pip(g);
         }
         Ok(self.main_page())
     }
@@ -2915,13 +3005,30 @@ impl MenuHandler for TvMenu {
     fn tick(&mut self, _g: &Game<'_>, menu: &mut Menu) {
         // Keep the VIper menu closed for the entire duration of Focus / Emulator Pass-Through
         // (including when activated via the `focus_tv` hotkey while the menu is already open).
-        if self.0.borrow().focus_mode && menu.is_open() {
+        let mut s = self.0.borrow_mut();
+        if s.focus_mode && menu.is_open() {
             menu.close();
         }
+        s.own_menu_open = menu.is_open();
     }
 
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
         match event {
+            Event::Closed => {
+                let mut s = self.0.borrow_mut();
+                s.own_menu_open = false;
+                let now = sys::now_ms();
+                let still_yield = should_yield_pip_for_menu(
+                    s.focus_mode,
+                    any_viper_menu_open(now),
+                    false,
+                );
+                s.pip_yielded_for_menu = still_yield;
+                if !still_yield && s.tv_power && s.cfg.pip != PipMode::Off {
+                    let z = s.pip_zoom_cur;
+                    s.sync_pip_now(g, true, z);
+                }
+            }
             Event::Toggled { page, row, on } => {
                 let mut close_menu_for_focus = false;
                 {
@@ -5412,5 +5519,32 @@ mod tests {
             2.0,
             None,
         ));
+    }
+
+    #[test]
+    fn menus_yield_pip_unless_in_focus_mode_and_pause_watch_detects_pause_menu() {
+        // Outside Focus Mode (`focus_mode = false`):
+        // - No menu & unpaused -> PiP stays visible!
+        assert!(!should_yield_pip_for_menu(false, false, false));
+        // - Any VIper mod menu open -> PiP yields so the menu is never cut off!
+        assert!(should_yield_pip_for_menu(false, true, false));
+        // - GTA VI native Pause Menu / Map open -> PiP yields cleanly!
+        assert!(should_yield_pip_for_menu(false, false, true));
+        assert!(should_yield_pip_for_menu(false, true, true));
+
+        // Inside Focus Mode (`focus_mode = true`): PiP Focus Theater NEVER yields!
+        assert!(!should_yield_pip_for_menu(true, false, false));
+        assert!(!should_yield_pip_for_menu(true, true, false));
+        assert!(!should_yield_pip_for_menu(true, false, true));
+        assert!(!should_yield_pip_for_menu(true, true, true));
+
+        // `GamePauseWatch` detects GTA VI's native pause menu after 300 ms of frozen game timer
+        // and clears immediately the frame the game timer advances again!
+        let mut pw = GamePauseWatch::default();
+        assert!(!pw.update(10_000, 1_000));
+        assert!(!pw.update(10_016, 1_016)); // advancing -> unpaused
+        assert!(!pw.update(10_016, 1_200)); // still < 300 ms
+        assert!(pw.update(10_016, 1_316)); // frozen >= 300 ms -> paused!
+        assert!(!pw.update(10_032, 1_332)); // resumed -> unpaused immediately!
     }
 }

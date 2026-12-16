@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.16
+
+- **Fixed: Menus Are Never Covered or Cut Off by PiP Windows (Unless in Focus Mode)**:
+  - Because VIper's `ImageRuntime` (`Game::show_image`) composites in Scaleform scene `slot + 0x100` above VIper's Mod Menu (`slot`) and GTA VI's native Pause Menu / Map, `in-game-tv` now automatically yields (hides) PiP instantaneously whenever **ANY** VIper Mod Menu (`TvMenu` or `viper_rt::bus::any_menu_blocking`) OR GTA VI's native Pause Menu / Map (`GamePauseWatch` on `GET_GAME_TIMER`) is open while outside Focus Mode, and restores PiP on the exact frame the menu closes — while keeping the 3D in-world TV and capture pipeline running smoothly uninterrupted!
+  - In **Focus Mode**, PiP Focus Theater Zoom remains visible and uninterrupted.
+
 ## v0.1.15
 
 - **Fixed: Focus Mode With PiP Active Now Cleanly Zooms PiP Instead of Yanking to the Locked 3D TV**:
