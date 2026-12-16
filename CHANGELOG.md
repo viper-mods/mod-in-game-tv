@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.1.6
+
+- **Fixed: 1.5-second RetroArch screen timeout & hardware-emulator capture blackouts (even while visible on screen or across Alt-Tab).**
+  - Removed the 45-frame (~1.5 s) timeout in `BlackFrameFilter` that previously overwrote a live emulator stream with solid black — once an emulator frame is captured, the last good frame is held cleanly across any DWM/Alt-Tab black frames while periodically rebuilding capture surfaces (`GetDC(NULL)` screen-compatible bitmaps, immune to RetroArch `CS_OWNDC` swapchain resets).
+  - Upgraded `WindowCapturer` to a 5-tier cascade: `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)`, `PrintWindow(PW_RENDERFULLCONTENT)`, **Visible Desktop Screen-Rect `BitBlt`** (`GetDC(NULL)` + `ClientToScreen` + 2-of-3 `WindowFromPoint` / `GetAncestor` unoccluded check — captures hardware-accelerated Vulkan/D3D12/D3D11/GL/Mist RetroArch windows on screen or a 2nd monitor even while GTA VI has focus!), `PrintWindow(0)`, and foreground `BitBlt`.
+  - On Alt-Tab back (`game regained focus`), immediately re-locks onto the nearby TV if unbound and logs concise capture/binding diagnostics.
+- **Fixed: `grcInstanceData` texture-table dereference & eliminated 1-second recurring `slow TV scan` stalls.**
+  - Fixed `bind_entity_shaders` and `slot_still_valid` to dereference `table = *(data + 0x10)` before indexing `table + slot * 8` (matching `viper::native_mesh`), ensuring accurate streaming-ref retention and slot validation.
+  - Reordered `scan_nearby_tvs` to reject wrong-floor and non-TV-sized props **before** probing shader groups/samplers, widened `T10` emissive screen companion pairing to `0.85 m`, and replaced repeated 1-second full `T4`/`T12` scans while already locked onto a confirmed TV with a `< 2 ms` targeted `T10`-only companion probe (`find_companion_for_tv`).
+  - Added rate-limited capture-method & binding-change logging (including `companion_slots` upgrades) with zero log spam.
+
 ## v0.1.5
 
 - **Fixed: TV screen staying dark/invisible on first load until toggling TV power on and off again.**

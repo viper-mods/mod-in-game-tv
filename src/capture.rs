@@ -414,8 +414,69 @@ pub enum BlackFrameDecision {
     ResetSurfaceAndHold,
 }
 
-/// Holds the last good captured frame across brief Alt-Tab / swapchain black-frame glitches
-/// (~1.5 s grace at 30 FPS) while still allowing genuine prolonged black screens through.
+/// Which capture backend last delivered a non-black frame on the background worker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CaptureMethod {
+    #[default]
+    None = 0,
+    PrintWindowClientFull = 1,
+    PrintWindowFull = 2,
+    DesktopBitBlt = 3,
+    PrintWindowBasic = 4,
+    WindowBitBlt = 5,
+}
+
+impl CaptureMethod {
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::PrintWindowClientFull,
+            2 => Self::PrintWindowFull,
+            3 => Self::DesktopBitBlt,
+            4 => Self::PrintWindowBasic,
+            5 => Self::WindowBitBlt,
+            _ => Self::None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::PrintWindowClientFull => "PrintWindow(client+full)",
+            Self::PrintWindowFull => "PrintWindow(full)",
+            Self::DesktopBitBlt => "DesktopBitBlt(visible)",
+            Self::PrintWindowBasic => "PrintWindow(basic)",
+            Self::WindowBitBlt => "WindowBitBlt(fg)",
+        }
+    }
+}
+
+/// Lightweight atomic diagnostics snapshot from [`WindowCapturer`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureStats {
+    pub published_frames: u64,
+    pub black_held: u64,
+    pub unresponsive_skips: u64,
+    pub method: CaptureMethod,
+}
+
+/// Three interior client-space probe points used to verify that a target window is visibly
+/// unoccluded on the desktop (e.g. side-by-side or on a second monitor) before screen-DC `BitBlt`.
+pub fn desktop_probe_points(cw: i32, ch: i32) -> [(i32, i32); 3] {
+    let w = cw.max(4);
+    let h = ch.max(4);
+    [(w / 2, h / 2), (w / 4, h / 4), ((w * 3) / 4, (h * 3) / 4)]
+}
+
+/// Requires at least 2 of the 3 interior client probe points to hit the target window (or a child
+/// owned by it) so we never accidentally capture GTA VI overlapping an occluded emulator window.
+pub const fn desktop_visibility_hits_enough(hits: u8) -> bool {
+    hits >= 2
+}
+
+/// Holds the last good captured frame indefinitely across Alt-Tab / DWM / hardware-emulator
+/// black-frame glitches — NEVER times out to overwrite a live emulator with solid black!
+/// Periodically requests a GDI surface rebuild so stale surfaces self-heal automatically.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BlackFrameFilter {
     had_non_black: bool,
@@ -424,7 +485,7 @@ pub struct BlackFrameFilter {
 
 impl BlackFrameFilter {
     pub const RESET_SURFACE_AT: u32 = 6;
-    pub const HOLD_LIMIT: u32 = 45;
+    pub const RESET_EVERY: u32 = 15;
 
     pub fn reset_for_new_target(&mut self) {
         self.had_non_black = false;
@@ -433,6 +494,10 @@ impl BlackFrameFilter {
 
     pub fn had_non_black(&self) -> bool {
         self.had_non_black
+    }
+
+    pub fn consecutive_black(&self) -> u32 {
+        self.consecutive_black
     }
 
     pub fn evaluate(&mut self, is_black: bool) -> BlackFrameDecision {
@@ -445,12 +510,14 @@ impl BlackFrameFilter {
             return BlackFrameDecision::Publish;
         }
         self.consecutive_black = self.consecutive_black.saturating_add(1);
-        if self.consecutive_black == Self::RESET_SURFACE_AT {
+        if self.consecutive_black == Self::RESET_SURFACE_AT
+            || (self.consecutive_black > Self::RESET_SURFACE_AT
+                && (self.consecutive_black - Self::RESET_SURFACE_AT)
+                    .is_multiple_of(Self::RESET_EVERY))
+        {
             BlackFrameDecision::ResetSurfaceAndHold
-        } else if self.consecutive_black < Self::HOLD_LIMIT {
-            BlackFrameDecision::HoldLastGood
         } else {
-            BlackFrameDecision::Publish
+            BlackFrameDecision::HoldLastGood
         }
     }
 }
@@ -474,7 +541,10 @@ mod win_impl {
     type EnumWindowsProc = unsafe extern "system" fn(Hwnd, isize) -> i32;
     type ThreadProc = unsafe extern "system" fn(*mut c_void) -> u32;
 
+    const PW_CLIENTONLY: u32 = 1;
     const PW_RENDERFULLCONTENT: u32 = 2;
+    const PW_CLIENT_FULL: u32 = PW_CLIENTONLY | PW_RENDERFULLCONTENT;
+    const GA_ROOT: u32 = 2;
     const SRCCOPY: u32 = 0x00CC_0020;
     const HALFTONE: i32 = 4;
     const DIB_RGB_COLORS: u32 = 0;
@@ -483,8 +553,15 @@ mod win_impl {
     const DWMWA_CLOAKED: u32 = 14;
     const WM_NULL: u32 = 0x0000;
     const SMTO_ABORTIFHUNG: u32 = 0x0002;
-    const RESPONSIVE_TIMEOUT_MS: u32 = 80;
+    const RESPONSIVE_TIMEOUT_MS: u32 = 150;
     const STOP_WAIT_MS: u32 = 200;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -542,6 +619,9 @@ mod win_impl {
         get_client_rect: unsafe extern "system" fn(Hwnd, *mut Rect) -> i32,
         get_window_thread_process_id: unsafe extern "system" fn(Hwnd, *mut u32) -> u32,
         get_foreground_window: Option<unsafe extern "system" fn() -> Hwnd>,
+        client_to_screen: Option<unsafe extern "system" fn(Hwnd, *mut Point) -> i32>,
+        window_from_point: Option<unsafe extern "system" fn(u64) -> Hwnd>,
+        get_ancestor: Option<unsafe extern "system" fn(Hwnd, u32) -> Hwnd>,
         send_message_timeout_w: Option<
             unsafe extern "system" fn(Hwnd, u32, usize, isize, u32, u32, *mut usize) -> usize,
         >,
@@ -618,6 +698,9 @@ mod win_impl {
                 get_client_rect: resolve_fn(u32_mod, "GetClientRect")?,
                 get_window_thread_process_id: resolve_fn(u32_mod, "GetWindowThreadProcessId")?,
                 get_foreground_window: resolve_fn(u32_mod, "GetForegroundWindow"),
+                client_to_screen: resolve_fn(u32_mod, "ClientToScreen"),
+                window_from_point: resolve_fn(u32_mod, "WindowFromPoint"),
+                get_ancestor: resolve_fn(u32_mod, "GetAncestor"),
                 send_message_timeout_w: resolve_fn(u32_mod, "SendMessageTimeoutW"),
                 print_window: resolve_fn(u32_mod, "PrintWindow")?,
                 get_dc: resolve_fn(u32_mod, "GetDC")?,
@@ -767,6 +850,46 @@ mod win_impl {
         }
     }
 
+    /// Packs a Win32 `POINT { x, y }` into the 64-bit register layout expected by x64 `WindowFromPoint`.
+    #[inline]
+    fn pack_point(pt: Point) -> u64 {
+        (pt.x as u32 as u64) | ((pt.y as u32 as u64) << 32)
+    }
+
+    /// Returns `Some((screen_x, screen_y))` of `hwnd`'s client origin when `hwnd` is visibly
+    /// unoccluded on the desktop (e.g. side-by-side or on a second monitor, even while GTA VI has
+    /// foreground focus!). Works with Vulkan, D3D12, D3D11, OpenGL, and Mist RetroArch windows.
+    unsafe fn visible_client_origin_on_desktop(
+        apis: &CaptureApis,
+        hwnd: Hwnd,
+        cw: i32,
+        ch: i32,
+    ) -> Option<(i32, i32)> {
+        let c2s = apis.client_to_screen?;
+        let wfp = apis.window_from_point?;
+        let mut origin = Point { x: 0, y: 0 };
+        if c2s(hwnd, &mut origin) == 0 {
+            return None;
+        }
+        let mut hits = 0u8;
+        for (px, py) in desktop_probe_points(cw, ch) {
+            let mut pt = Point { x: px, y: py };
+            if c2s(hwnd, &mut pt) == 0 {
+                continue;
+            }
+            let hit = wfp(pack_point(pt));
+            if hit == hwnd
+                || (!hit.is_null()
+                    && apis
+                        .get_ancestor
+                        .is_some_and(|ga| ga(hit, GA_ROOT) == hwnd))
+            {
+                hits += 1;
+            }
+        }
+        desktop_visibility_hits_enough(hits).then_some((origin.x, origin.y))
+    }
+
     struct SharedState {
         apis: CaptureApis,
         stop: AtomicBool,
@@ -779,6 +902,9 @@ mod win_impl {
         target_fps: AtomicU32,
         target_alive: AtomicBool,
         seq: AtomicU64,
+        black_held: AtomicU64,
+        unresponsive_skips: AtomicU64,
+        last_method: AtomicU32,
         filter: Mutex<String>,
         frames: TripleBuf<CapturedFrame>,
         windows_out: TripleBuf<Vec<WindowEntry>>,
@@ -828,6 +954,9 @@ mod win_impl {
                 target_fps: AtomicU32::new(30),
                 target_alive: AtomicBool::new(false),
                 seq: AtomicU64::new(0),
+                black_held: AtomicU64::new(0),
+                unresponsive_skips: AtomicU64::new(0),
+                last_method: AtomicU32::new(0),
                 filter: Mutex::new(String::new()),
                 frames: TripleBuf::new(),
                 windows_out: TripleBuf::new(),
@@ -968,6 +1097,18 @@ mod win_impl {
             self.shared
                 .as_ref()
                 .is_some_and(|s| s.target_alive.load(Ordering::Acquire))
+        }
+
+        pub fn stats(&self) -> CaptureStats {
+            match self.shared.as_ref() {
+                Some(s) => CaptureStats {
+                    published_frames: s.seq.load(Ordering::Acquire),
+                    black_held: s.black_held.load(Ordering::Acquire),
+                    unresponsive_skips: s.unresponsive_skips.load(Ordering::Acquire),
+                    method: CaptureMethod::from_u8(s.last_method.load(Ordering::Acquire) as u8),
+                },
+                None => CaptureStats::default(),
+            }
         }
 
         /// Wait-free atomic swap: copies the newest captured BGRA frame into `out` if `seq > last_seq`.
@@ -1120,7 +1261,9 @@ mod win_impl {
                 continue;
             }
 
-            // Lazily create/recreate source capture surface when window size, HWND, or Alt-Tab changes.
+            // Lazily create/recreate source capture surface using the desktop screen DC (`GetDC(NULL)`)
+            // so `CS_OWNDC` swapchain resets (RetroArch OpenGL/Vulkan/Mist on Alt-Tab) never invalidate
+            // our compatible bitmap!
             let hwnd_changed = hwnd != last_hwnd;
             let force_reset = s.reset_surfaces.swap(false, Ordering::AcqRel);
             if hwnd_changed {
@@ -1138,18 +1281,18 @@ mod win_impl {
                 }
                 src_w = 0;
                 src_h = 0;
-                let wnd_dc = (apis.get_dc)(hwnd);
-                if !wnd_dc.is_null() {
-                    src_dc = (apis.create_compatible_dc)(wnd_dc);
+                let screen_dc = (apis.get_dc)(core::ptr::null_mut());
+                if !screen_dc.is_null() {
+                    src_dc = (apis.create_compatible_dc)(screen_dc);
                     if !src_dc.is_null() {
-                        src_bmp = (apis.create_compatible_bitmap)(wnd_dc, cw, ch);
+                        src_bmp = (apis.create_compatible_bitmap)(screen_dc, cw, ch);
                         if !src_bmp.is_null() {
                             (apis.select_object)(src_dc, src_bmp);
                             src_w = cw;
                             src_h = ch;
                         }
                     }
-                    (apis.release_dc)(hwnd, wnd_dc);
+                    (apis.release_dc)(core::ptr::null_mut(), screen_dc);
                 }
             }
 
@@ -1190,11 +1333,12 @@ mod win_impl {
             };
 
             if !src_dc.is_null() && !src_bmp.is_null() {
-                // Probe responsiveness (80 ms timeout) BEFORE calling PrintWindow so hung/gadget
-                // windows can never block even this background thread. If temporarily unresponsive
-                // (e.g. mid-Alt-Tab swapchain transition), hold the last good frame instead of
-                // BitBlting an occluded black window!
+                // Probe responsiveness (150 ms timeout) BEFORE calling PrintWindow so hung/gadget
+                // windows can never block even this background thread.
                 let responsive = window_is_responsive(apis, hwnd);
+                if !responsive {
+                    s.unresponsive_skips.fetch_add(1, Ordering::Relaxed);
+                }
                 let is_target_fg = apis
                     .get_foreground_window
                     .is_some_and(|f| f() == hwnd);
@@ -1202,13 +1346,50 @@ mod win_impl {
 
                 let mut captured = false;
                 let mut frame_black = true;
-                if responsive && (apis.print_window)(hwnd, src_dc, PW_RENDERFULLCONTENT) != 0 {
+                let mut used_method = CaptureMethod::None;
+
+                // Tier 1: PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT) — exact client area,
+                // works even when RetroArch is behind GTA VI on a single monitor.
+                if responsive && (apis.print_window)(hwnd, src_dc, PW_CLIENT_FULL) != 0 {
                     blit_to_dst(apis, src_dc, cw, ch, dst_dc, dst_w, dst_h);
                     let slice = core::slice::from_raw_parts(dst_bits, byte_len);
                     frame_black = is_frame_all_black(slice, dst_w, dst_h);
                     captured = true;
+                    used_method = CaptureMethod::PrintWindowClientFull;
                 }
-                if (!captured || (frame_black && black_filter.had_non_black()))
+                // Tier 2: PrintWindow(PW_RENDERFULLCONTENT)
+                if (!captured || frame_black)
+                    && responsive
+                    && (apis.print_window)(hwnd, src_dc, PW_RENDERFULLCONTENT) != 0
+                {
+                    blit_to_dst(apis, src_dc, cw, ch, dst_dc, dst_w, dst_h);
+                    let slice = core::slice::from_raw_parts(dst_bits, byte_len);
+                    frame_black = is_frame_all_black(slice, dst_w, dst_h);
+                    captured = true;
+                    used_method = CaptureMethod::PrintWindowFull;
+                }
+                // Tier 3: Visible Desktop Screen-Rect BitBlt (GetDC(NULL) at ClientToScreen) —
+                // captures hardware-accelerated RetroArch (Vulkan/D3D12/D3D11/GL/Mist) whenever it
+                // is visible on screen (side-by-side or on a 2nd monitor), EVEN while GTA VI has
+                // foreground focus!
+                if !captured || frame_black {
+                    if let Some((sx, sy)) = visible_client_origin_on_desktop(apis, hwnd, cw, ch) {
+                        let screen_dc = (apis.get_dc)(core::ptr::null_mut());
+                        if !screen_dc.is_null() {
+                            if (apis.bit_blt)(src_dc, 0, 0, cw, ch, screen_dc, sx, sy, SRCCOPY) != 0
+                            {
+                                blit_to_dst(apis, src_dc, cw, ch, dst_dc, dst_w, dst_h);
+                                let slice = core::slice::from_raw_parts(dst_bits, byte_len);
+                                frame_black = is_frame_all_black(slice, dst_w, dst_h);
+                                captured = true;
+                                used_method = CaptureMethod::DesktopBitBlt;
+                            }
+                            (apis.release_dc)(core::ptr::null_mut(), screen_dc);
+                        }
+                    }
+                }
+                // Tier 4: PrintWindow(0)
+                if (!captured || frame_black)
                     && responsive
                     && (apis.print_window)(hwnd, src_dc, 0) != 0
                 {
@@ -1216,8 +1397,10 @@ mod win_impl {
                     let slice = core::slice::from_raw_parts(dst_bits, byte_len);
                     frame_black = is_frame_all_black(slice, dst_w, dst_h);
                     captured = true;
+                    used_method = CaptureMethod::PrintWindowBasic;
                 }
-                if (!captured || (frame_black && black_filter.had_non_black())) && is_target_fg {
+                // Tier 5: Direct window DC BitBlt when target is foreground.
+                if (!captured || frame_black) && is_target_fg {
                     let wnd_dc = (apis.get_dc)(hwnd);
                     if !wnd_dc.is_null() {
                         if (apis.bit_blt)(src_dc, 0, 0, cw, ch, wnd_dc, 0, 0, SRCCOPY) != 0 {
@@ -1225,6 +1408,7 @@ mod win_impl {
                             let slice = core::slice::from_raw_parts(dst_bits, byte_len);
                             frame_black = is_frame_all_black(slice, dst_w, dst_h);
                             captured = true;
+                            used_method = CaptureMethod::WindowBitBlt;
                         }
                         (apis.release_dc)(hwnd, wnd_dc);
                     }
@@ -1233,6 +1417,7 @@ mod win_impl {
                 if captured {
                     match black_filter.evaluate(frame_black) {
                         BlackFrameDecision::Publish => {
+                            s.last_method.store(used_method as u32, Ordering::Release);
                             seq = seq.wrapping_add(1).max(1);
                             s.frames.publish_with(|slot| {
                                 if slot.bgra.len() != byte_len {
@@ -1249,8 +1434,11 @@ mod win_impl {
                             });
                             s.seq.store(seq, Ordering::Release);
                         }
-                        BlackFrameDecision::HoldLastGood => {}
+                        BlackFrameDecision::HoldLastGood => {
+                            s.black_held.fetch_add(1, Ordering::Relaxed);
+                        }
                         BlackFrameDecision::ResetSurfaceAndHold => {
+                            s.black_held.fetch_add(1, Ordering::Relaxed);
                             s.reset_surfaces.store(true, Ordering::Release);
                         }
                     }
@@ -1324,6 +1512,9 @@ mod win_impl {
         }
         pub fn target_alive(&self) -> bool {
             false
+        }
+        pub fn stats(&self) -> CaptureStats {
+            CaptureStats::default()
         }
         pub fn poll_frame(&mut self, _last_seq: u64, _out: &mut CapturedFrame) -> bool {
             false

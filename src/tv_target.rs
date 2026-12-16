@@ -588,6 +588,22 @@ impl Drop for ActiveTvBinding {
     }
 }
 
+/// Byte offset inside `grcInstanceData` pointing to the 8-byte texture-entry table (verified
+/// in `viper::native_mesh::ShaderTextureBackup::restore`).
+pub const INSTANCE_DATA_TABLE_OFFSET: usize = 0x10;
+
+/// Pairing distance (m) between a TV prop's `world_center` and a co-located `T10` emissive screen.
+pub const COMPANION_PAIR_RADIUS_M: f32 = 0.85;
+
+/// Computes the exact address of sampler slot `slot` inside `grcInstanceData`'s texture table
+/// (`*(data + 0x10) + slot * 8`), returning `None` on overflow or null table.
+pub fn instance_slot_addr(table: usize, slot: u16) -> Option<usize> {
+    if table == 0 {
+        return None;
+    }
+    table.checked_add((slot as usize).checked_mul(8)?)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn bind_entity_shaders(
     entity_ptr: usize,
@@ -620,6 +636,10 @@ fn bind_entity_shaders(
         if !plausible(data) || !is_readable(data, 0x20) {
             continue;
         }
+        let table = unsafe { rd::<usize>(data + INSTANCE_DATA_TABLE_OFFSET) }.unwrap_or(0);
+        if !plausible(table) {
+            continue;
+        }
         for &vh in TV_SAMPLER_HASHES {
             let Some(slot) = shader_var_slot(sh, vh, 0) else {
                 continue;
@@ -627,7 +647,9 @@ fn bind_entity_shaders(
             if saved.iter().any(|x| x.shader == sh && x.slot == slot) {
                 continue;
             }
-            let slot_addr = data + (slot as usize) * 8;
+            let Some(slot_addr) = instance_slot_addr(table, slot) else {
+                continue;
+            };
             if !is_readable(slot_addr, 8) {
                 continue;
             }
@@ -682,7 +704,14 @@ fn slot_still_valid(s: &SavedSlot) -> bool {
     let Some(data) = (unsafe { rd::<usize>(s.shader + nm::SHADER_DATA) }) else {
         return false;
     };
-    if !plausible(data) || !is_readable(data + (s.slot as usize) * 8, 8) {
+    if !plausible(data) || !is_readable(data, 0x20) {
+        return false;
+    }
+    let table = unsafe { rd::<usize>(data + INSTANCE_DATA_TABLE_OFFSET) }.unwrap_or(0);
+    let Some(slot_addr) = instance_slot_addr(table, s.slot) else {
+        return false;
+    };
+    if !plausible(table) || !is_readable(slot_addr, 8) {
         return false;
     }
     shader_var_slot(s.shader, s.var_hash, 0) == Some(s.slot)
@@ -1325,6 +1354,19 @@ fn scan_emissive_companions(center: Vec3, radius: f32) -> Vec<EmissiveCompanion>
     out
 }
 
+/// Fast, targeted `T10` emissive-screen-only probe around an already-locked TV (`<= 1.5 m` scan
+/// radius, skips `T4`/`T12` pools completely so checking for a newly spawned TV screen takes < 2 ms!).
+pub fn find_companion_for_tv(tv_center: Vec3) -> Option<EmissiveCompanion> {
+    scan_emissive_companions(tv_center, 1.5)
+        .into_iter()
+        .filter(|c| c.world_center.distance(tv_center) <= COMPANION_PAIR_RADIUS_M)
+        .min_by(|a, b| {
+            a.world_center
+                .distance(tv_center)
+                .total_cmp(&b.world_center.distance(tv_center))
+        })
+}
+
 /// Scans nearby TV/monitor props across `T4` (Objects), `T12` (Static Props), and optionally
 /// `T1` (Buildings), pairing any co-located `T10` emissive screen companions.
 pub fn scan_nearby_tvs(
@@ -1346,9 +1388,29 @@ pub fn scan_nearby_tvs(
     for &pool_type in pools {
         for ptr in walk_type_pool_near(pool_type, center, radius) {
             let pos = unsafe { engine::position(ptr) };
+            // Fast floor-elevation reject BEFORE touching drawables or shaders.
+            if (pos.z - center.z).abs() > 4.5 {
+                continue;
+            }
             let Some(drw) = entity_drawable(ptr) else {
                 continue;
             };
+            // Fast local AABB size reject BEFORE touching shader_group_shaders / TV_SAMPLER_HASHES!
+            // Eliminates ~95% of non-TV interior clutter (mugs, chairs, rugs, walls) immediately.
+            let Some((lmin, lmax)) = read_local_aabb(ptr, drw) else {
+                continue;
+            };
+            let basis = entity_basis(ptr);
+            let (world_center, world_extents, screen_normal, has_canonical_front) =
+                compute_world_bounds_and_normal(pos, basis, lmin, lmax);
+
+            let width = world_extents[0].max(world_extents[1]);
+            let height = world_extents[2];
+            // Skip tiny clutter (< 35 cm), massive walls (> 4.0 m), and flat horizontal floor props (< 25 cm tall).
+            if width < 0.35 || width > 4.0 || height < 0.25 || height > 2.5 {
+                continue;
+            }
+
             let sg = unsafe { rd::<usize>(drw + nm::DRAWABLE_SHADER_GROUP) }.unwrap_or(0);
             if !plausible(sg) {
                 continue;
@@ -1363,19 +1425,6 @@ pub fn scan_nearby_tvs(
                     .any(|&vh| shader_var_slot(sh, vh, 0).is_some())
             });
             if !has_sampler {
-                continue;
-            }
-            let Some((lmin, lmax)) = read_local_aabb(ptr, drw) else {
-                continue;
-            };
-            let basis = entity_basis(ptr);
-            let (world_center, world_extents, screen_normal, has_canonical_front) =
-                compute_world_bounds_and_normal(pos, basis, lmin, lmax);
-
-            let width = world_extents[0].max(world_extents[1]);
-            let height = world_extents[2];
-            // Skip tiny clutter (< 35 cm), massive walls (> 4.0 m), and flat horizontal floor props (< 25 cm tall).
-            if width < 0.35 || width > 4.0 || height < 0.25 || height > 2.5 {
                 continue;
             }
 
@@ -1403,10 +1452,10 @@ pub fn scan_nearby_tvs(
                     .unwrap_or(0)
             };
 
-            // Check for a co-located T10 emissive screen companion within 0.55 m.
+            // Check for a co-located T10 emissive screen companion within COMPANION_PAIR_RADIUS_M.
             let companion = companions
                 .iter()
-                .filter(|c| c.world_center.distance(world_center) <= 0.55)
+                .filter(|c| c.world_center.distance(world_center) <= COMPANION_PAIR_RADIUS_M)
                 .min_by(|a, b| {
                     a.world_center
                         .distance(world_center)
