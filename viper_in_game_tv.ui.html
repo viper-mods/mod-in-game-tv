@@ -173,8 +173,8 @@
       </label>
       <label>TV Render Mode
         <select id="render_mode">
-          <option value="crisp">Crisp Front Screen (Zero Ghosting — Recommended)</option>
-          <option value="shader">World Shader (PBR Prop)</option>
+          <option value="shader">3D TV Model (In-World — Recommended)</option>
+          <option value="focus_crisp">3D TV + Crisp Focus Overlay (Zero Ghosting in Focus Mode)</option>
         </select>
       </label>
       <label>Picture-in-Picture Fallback
@@ -194,11 +194,12 @@
           <option value="60">60 seconds</option>
         </select>
       </label>
-      <label>Brightness &amp; Shadow Lift (<span id="brightnessVal">100%</span>)
-        <input id="brightness" type="range" min="50" max="300" step="10" value="100">
+      <label>Brightness &amp; Soft-Shoulder Lift (<span id="brightnessVal">145%</span>)
+        <input id="brightness" type="range" min="50" max="300" step="10" value="145">
       </label>
     </div>
     <div style="margin-top:8px; display:flex; flex-wrap:wrap; gap:14px;">
+      <label class="switch"><input id="hide_back_of_tv" type="checkbox"> Hide Back of TV (Front-Only)</label>
       <label class="switch"><input id="crt_scanlines" type="checkbox"> Retro CRT Scanlines</label>
       <label class="switch"><input id="auto_lock" type="checkbox"> Auto-Lock Nearest TV</label>
       <label class="switch"><input id="auto_power_on" type="checkbox"> Auto Power On at Launch (default Off)</label>
@@ -234,12 +235,13 @@
     $('resolution').value = m.resolution || '540p';
     $('fps').value = String(m.fps || 60);
     $('aspect').value = m.aspect || 'fit';
-    $('render_mode').value = m.render_mode || 'crisp';
+    $('render_mode').value = m.render_mode === 'focus_crisp' ? 'focus_crisp' : 'shader';
     $('pip').value = m.pip || 'off';
     $('slideshow_secs').value = String(m.slideshow_secs ?? 10);
-    const br = Number(m.brightness ?? 100);
-    $('brightness').value = String(Math.max(50, Math.min(300, isNaN(br) ? 100 : br)));
+    const br = Number(m.brightness ?? 145);
+    $('brightness').value = String(Math.max(50, Math.min(300, isNaN(br) ? 145 : br)));
     $('brightnessVal').textContent = $('brightness').value + '%';
+    $('hide_back_of_tv').checked = m.hide_back_of_tv !== false && m.hide_back_of_tv !== 'false';
     $('crt_scanlines').checked = m.crt_scanlines === true || m.crt_scanlines === 'true';
     $('auto_lock').checked = m.auto_lock !== false && m.auto_lock !== 'false';
     $('auto_power_on').checked = m.auto_power_on === true || m.auto_power_on === 'true';
@@ -263,6 +265,7 @@
     next.mod = Object.assign({}, loaded.mod || {}, {
       auto_power_on: $('auto_power_on').checked,
       render_mode: $('render_mode').value,
+      hide_back_of_tv: $('hide_back_of_tv').checked,
       source: $('source').value,
       channel: $('channel').value,
       window_filter: $('window_filter').value.trim(),

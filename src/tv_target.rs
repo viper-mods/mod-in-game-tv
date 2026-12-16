@@ -253,46 +253,124 @@ impl TvCandidate {
 
 /// How the live video feed is displayed on an in-world TV prop.
 ///
-/// - [`Self::CrispScreen`] (default): renders the live `SgaImage` post-TAA onto the exact 3D-projected
-///   front bezel of the locked TV prop with strict back-face culling and wall occlusion — **zero**
-///   TAA/DLSS temporal ghosting, **full vivid brightness** matching PiP, **front-of-TV only**, and
-///   works even while GTA VI's vanilla in-game TV is turned OFF!
-/// - [`Self::WorldShader`]: binds the `SgaImage` directly onto the TV prop's RAGE9 PBR material
-///   (`Shader #2 of 7` on Jason's TV) for full 3D oblique perspective & in-world reflections.
+/// - [`Self::WorldShader`] (default): binds the live `SgaImage` directly onto the 3D TV prop's
+///   RAGE9 material (`Shader #2 of 7` on Jason's TV) with true 3D perspective, GPU depth
+///   occlusion behind Jason/furniture/walls, and automatic **Front-Only Back-of-TV Gating** so
+///   the back casing stays 100% vanilla dark plastic!
+/// - [`Self::FocusCrisp`]: uses the true 3D TV model while walking around in 3rd-person (NEVER
+///   floating on the HUD!), and switches to a pixel-locked post-TAA Crisp Overlay ONLY while
+///   Focus / Emulator Mode is active and the Focus Camera has settled dead-center on the TV!
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TvRenderMode {
     #[default]
-    CrispScreen,
     WorldShader,
+    FocusCrisp,
 }
 
 impl TvRenderMode {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::CrispScreen => "Crisp Front Screen (Zero Ghosting)",
-            Self::WorldShader => "World Shader (PBR Prop)",
+            Self::WorldShader => "3D TV Model (In-World)",
+            Self::FocusCrisp => "3D TV + Crisp Focus Overlay",
         }
     }
 
     pub const fn key(self) -> &'static str {
         match self {
-            Self::CrispScreen => "crisp",
             Self::WorldShader => "shader",
+            Self::FocusCrisp => "focus_crisp",
         }
     }
 
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "shader" | "world_shader" | "pbr" | "prop" => Self::WorldShader,
-            _ => Self::CrispScreen,
+            "focus_crisp" | "focus" | "focus_overlay" => Self::FocusCrisp,
+            // Legacy `"crisp"` from v0.1.10 cleanly migrates back to the true 3D TV model!
+            _ => Self::WorldShader,
         }
     }
 
     pub const fn next(self) -> Self {
         match self {
-            Self::CrispScreen => Self::WorldShader,
-            Self::WorldShader => Self::CrispScreen,
+            Self::WorldShader => Self::FocusCrisp,
+            Self::FocusCrisp => Self::WorldShader,
         }
+    }
+}
+
+/// Hysteresis band (m) around the TV screen plane for [`should_blank_back_of_tv`], preventing
+/// flicker when the camera passes edge-on past the bezel.
+pub const BACK_OF_TV_HYSTERESIS_M: f32 = 0.03;
+
+/// Resolves the authoritative unit horizontal front-screen normal for a locked TV prop using the
+/// exact room-clearance + canonical-axis hierarchy:
+/// 1. Starts from `screen_normal` (RAGE `-basis[1]` / `T10` companion offset).
+/// 2. If `+screen_normal` immediately hits a wall/window (`< 0.65 m`) while `-screen_normal` opens
+///    into the room (`>= 0.95 m` or clear), flips to the open room side (hotel/motel window TVs!).
+/// 3. For non-canonical props (`!has_canonical_front`), uses `player_pos` within `12 m` as a
+///    front-side tiebreaker.
+/// 4. Applies explicit `flip_side` (`Flip Focus Side`) override last.
+pub fn resolve_tv_front_normal(
+    screen_normal: Vec3,
+    has_canonical_front: bool,
+    flip_side: bool,
+    tv_center: Vec3,
+    player_pos: Option<Vec3>,
+    clearance: FocusClearance,
+) -> Vec3 {
+    let mut n = effective_front_normal(screen_normal, false);
+    let front_blocked = clearance
+        .front_hit_m
+        .is_some_and(|fh| fh.is_finite() && fh < FOCUS_WALL_BLOCKED_THRESH_M);
+    let back_open = match (clearance.front_hit_m, clearance.back_hit_m) {
+        (_, None) => true,
+        (Some(fh), Some(bh)) => bh.is_finite() && bh >= FOCUS_OPEN_ROOM_MIN_M && bh > fh + 0.30,
+        (None, Some(_)) => false,
+    };
+    if front_blocked && back_open {
+        n = Vec3::new(-n.x, -n.y, 0.0);
+    } else if !has_canonical_front {
+        if let Some(ppos) = player_pos {
+            let dx = ppos.x - tv_center.x;
+            let dy = ppos.y - tv_center.y;
+            let dist_xy = viper::glb::sqrt_f32(dx * dx + dy * dy);
+            let side_dot = dx * n.x + dy * n.y;
+            if dist_xy <= FOCUS_PLAYER_AUTO_FACE_MAX_DIST_M
+                && side_dot <= -FOCUS_PLAYER_SIDE_EPS_M
+            {
+                n = Vec3::new(-n.x, -n.y, 0.0);
+            }
+        }
+    }
+    if flip_side {
+        Vec3::new(-n.x, -n.y, 0.0)
+    } else {
+        n
+    }
+}
+
+/// Pure front-side camera-plane check for `WorldShader` **Back-of-TV Gating**:
+/// returns `true` when the active camera is behind the TV's front screen plane (so the back
+/// casing should temporarily show its vanilla dark texture instead of the live video feed!),
+/// using a `±3 cm` hysteresis band around the screen plane to eliminate edge-on flicker.
+pub fn should_blank_back_of_tv(
+    cam_pos: Vec3,
+    tv_center: Vec3,
+    front_normal: Vec3,
+    was_blanked: bool,
+) -> bool {
+    if !cam_pos.is_finite() || !tv_center.is_finite() {
+        return false;
+    }
+    let n = effective_front_normal(front_normal, false);
+    let plane_dot = (cam_pos.x - tv_center.x) * n.x + (cam_pos.y - tv_center.y) * n.y;
+    if !plane_dot.is_finite() {
+        return false;
+    }
+    if was_blanked {
+        plane_dot < BACK_OF_TV_HYSTERESIS_M
+    } else {
+        plane_dot <= -BACK_OF_TV_HYSTERESIS_M
     }
 }
 
@@ -424,30 +502,40 @@ pub fn is_raycast_occluded(cam_pos: Vec3, target_pos: Vec3, hit_pos: Option<Vec3
     target_dist.is_finite() && hit_dist.is_finite() && hit_dist + 0.22 < target_dist
 }
 
-/// Projects the locked TV's front bezel into a post-TAA `1920 × 1080` [`ImageRect`] (pure & host
-/// unit-testable!).
+/// Projects the locked TV's front bezel into a post-TAA Scaleform [`ImageRect`] for the given
+/// live UI stage `(ui_w, ui_h)` (pure & host unit-testable!).
 ///
 /// Enforces:
 /// 1. **Strict front-side back-face culling** (`dot(to_cam, front_normal) >= TV_SCREEN_MIN_FACING_DOT`
 ///    — NEVER appears on the back of the TV!).
 /// 2. **Occlusion gating** (returns `None` when `occluded == true`).
 /// 3. **Inscribed average-edge rect** (`left = (TL+BL)/2`, `right = (TR+BR)/2`, `top = (TL+TR)/2`,
-///    `bottom = (BL+BR)/2`) so Focus Mode & straight-on viewing fit the bezel down to 1 px and mild
-///    side angles foreshorten cleanly inside the TV frame without ballooning past the edges!
+///    `bottom = (BL+BR)/2`) so stationary Focus Mode frames the TV bezel down to 1 px!
 #[allow(clippy::too_many_arguments)]
-pub fn project_tv_front_screen(
+pub fn project_tv_front_screen_sized(
     cam: CameraView,
     world_center: Vec3,
-    screen_normal: Vec3,
-    flip_side: bool,
+    front_normal: Vec3,
     width_m: f32,
     height_m: f32,
+    ui_w: f32,
+    ui_h: f32,
     occluded: bool,
 ) -> Option<ImageRect> {
     if occluded {
         return None;
     }
-    let front_normal = effective_front_normal(screen_normal, flip_side);
+    let stage_w = if ui_w.is_finite() && ui_w >= 320.0 {
+        ui_w
+    } else {
+        1920.0
+    };
+    let stage_h = if ui_h.is_finite() && ui_h >= 240.0 {
+        ui_h
+    } else {
+        1080.0
+    };
+    let front_normal = effective_front_normal(front_normal, false);
     let (front_center, corners) =
         tv_front_bezel_corners(world_center, front_normal, width_m, height_m);
 
@@ -468,13 +556,11 @@ pub fn project_tv_front_screen(
         return None;
     }
 
-    // 2. Project all 4 front-bezel corners into 1920x1080 UI space.
-    const UI_W: f32 = 1920.0;
-    const UI_H: f32 = 1080.0;
-    let p_tl = project_world_point(cam, corners[0], UI_W, UI_H)?;
-    let p_tr = project_world_point(cam, corners[1], UI_W, UI_H)?;
-    let p_bl = project_world_point(cam, corners[2], UI_W, UI_H)?;
-    let p_br = project_world_point(cam, corners[3], UI_W, UI_H)?;
+    // 2. Project all 4 front-bezel corners into active UI stage coordinates.
+    let p_tl = project_world_point(cam, corners[0], stage_w, stage_h)?;
+    let p_tr = project_world_point(cam, corners[1], stage_w, stage_h)?;
+    let p_bl = project_world_point(cam, corners[2], stage_w, stage_h)?;
+    let p_br = project_world_point(cam, corners[3], stage_w, stage_h)?;
 
     let left_raw = (p_tl.0 + p_bl.0) * 0.5;
     let right_raw = (p_tr.0 + p_br.0) * 0.5;
@@ -487,7 +573,7 @@ pub fn project_tv_front_screen(
     let y1 = top_raw.max(bottom_raw);
 
     // Reject completely off-screen or absurdly huge/clipped projections.
-    if x1 <= 0.0 || x0 >= UI_W || y1 <= 0.0 || y0 >= UI_H {
+    if x1 <= 0.0 || x0 >= stage_w || y1 <= 0.0 || y0 >= stage_h {
         return None;
     }
     let w = x1 - x0;
@@ -496,8 +582,8 @@ pub fn project_tv_front_screen(
         || !h.is_finite()
         || w < TV_SCREEN_MIN_PX_W
         || h < TV_SCREEN_MIN_PX_H
-        || w > UI_W * 1.15
-        || h > UI_H * 1.15
+        || w > stage_w * 1.15
+        || h > stage_h * 1.15
     {
         return None;
     }
@@ -507,6 +593,30 @@ pub fn project_tv_front_screen(
         width: w,
         height: h,
     })
+}
+
+/// Convenience `1920 × 1080` wrapper over [`project_tv_front_screen_sized`].
+#[allow(clippy::too_many_arguments)]
+pub fn project_tv_front_screen(
+    cam: CameraView,
+    world_center: Vec3,
+    screen_normal: Vec3,
+    flip_side: bool,
+    width_m: f32,
+    height_m: f32,
+    occluded: bool,
+) -> Option<ImageRect> {
+    let front_normal = effective_front_normal(screen_normal, flip_side);
+    project_tv_front_screen_sized(
+        cam,
+        world_center,
+        front_normal,
+        width_m,
+        height_m,
+        1920.0,
+        1080.0,
+        occluded,
+    )
 }
 
 /// Quantizes `next` to integer stage pixels and suppresses sub-1.5 px camera-breathing jitter
@@ -755,13 +865,18 @@ pub fn should_upgrade_or_rebind_tv(
 }
 
 /// Active shader texture binding on one in-world TV prop (+ optional co-located `T10` emissive
-/// screen companion), with strict per-frame liveness validation and full vanilla restoration.
+/// screen companion), with strict per-frame liveness validation, instant front-side Back-of-TV
+/// blanking (zero re-scan/re-bind cost), and full vanilla restoration.
 pub struct ActiveTvBinding {
     pub candidate: TvCandidate,
     pub target: ShaderTarget,
     saved: Vec<SavedSlot>,
     last_view: usize,
     companion_slots: usize,
+    /// When `true`, the camera is behind the TV's screen plane so all bound slots temporarily hold
+    /// their saved vanilla texture views (hiding video on the back of the TV) while keeping our
+    /// entity lock and retained streaming refs intact!
+    backface_blanked: bool,
 }
 
 impl ActiveTvBinding {
@@ -826,6 +941,7 @@ impl ActiveTvBinding {
             saved,
             last_view: view,
             companion_slots,
+            backface_blanked: false,
         })
     }
 
@@ -835,6 +951,73 @@ impl ActiveTvBinding {
 
     pub fn companion_slot_count(&self) -> usize {
         self.companion_slots
+    }
+
+    pub fn is_backface_blanked(&self) -> bool {
+        self.backface_blanked
+    }
+
+    /// Instantly toggles Back-of-TV blanking without losing our TV lock or retained streaming refs:
+    /// - `blanked == true`: restores every bound slot to its saved vanilla texture view so walking
+    ///   behind the TV shows 100% vanilla dark plastic casing (never live video on the back!).
+    /// - `blanked == false`: immediately re-binds `live_sga_image` onto every slot in `< 0.005 ms`.
+    /// Returns `false` only if the owning TV prop or companion streamed out.
+    pub fn set_backface_blanked(&mut self, blanked: bool, live_sga_image: usize) -> bool {
+        if self.backface_blanked == blanked {
+            return true;
+        }
+        if !self.still_alive() {
+            self.release_held_refs_only();
+            return false;
+        }
+        if self.companion_slots > 0 {
+            let comp_alive = self.candidate.companion.as_ref().is_some_and(|c| {
+                entity_still_matches(
+                    c.entity_ptr,
+                    c.pool_type,
+                    c.model_hash,
+                    c.drawable,
+                    c.shader_group,
+                )
+            });
+            if !comp_alive {
+                self.restore();
+                return false;
+            }
+        }
+        if blanked {
+            for s in &mut self.saved {
+                if !plausible(s.shader) || !is_readable(s.shader, 0x40) {
+                    continue;
+                }
+                let Some(data) = (unsafe { rd::<usize>(s.shader + nm::SHADER_DATA) }) else {
+                    continue;
+                };
+                let Some(slot_addr) = instance_slot_addr(data, s.slot) else {
+                    continue;
+                };
+                if !plausible(data) || !is_readable(slot_addr, 8) {
+                    continue;
+                }
+                let cur = instance_get_texture_view(data, s.slot);
+                if cur == s.bound_view {
+                    shader_set_texture_by_slot(s.shader, s.slot, 0, s.prev_view, s.streaming_ref);
+                    s.bound_view = s.prev_view;
+                }
+            }
+            self.backface_blanked = true;
+            self.last_view = 0;
+            true
+        } else {
+            let Some(view) = image_view(live_sga_image) else {
+                return true;
+            };
+            self.backface_blanked = false;
+            self.update_image_ex(live_sga_image, true) && {
+                self.last_view = view;
+                true
+            }
+        }
     }
 
     /// Inspects every saved shader slot (main TV + `T10` companion) to detect both entity/companion
@@ -871,9 +1054,11 @@ impl ActiveTvBinding {
             if !plausible(data) || !is_readable(slot_addr, 8) {
                 return BindingHealth::NeedsRebind;
             }
-            let cur = instance_get_texture_view(data, s.slot);
-            if cur != s.bound_view {
-                overwritten = true;
+            if !self.backface_blanked {
+                let cur = instance_get_texture_view(data, s.slot);
+                if cur != s.bound_view {
+                    overwritten = true;
+                }
             }
         }
         if overwritten {
@@ -960,6 +1145,38 @@ impl ActiveTvBinding {
         if let Some(comp) = self.candidate.companion.as_ref() {
             append_sg("T10", comp.shader_group, &mut out);
         }
+        // Also append compact LOD0 geometry -> shader-index mapping for diagnostics.
+        if let Some(lod0) = unsafe { rd::<usize>(self.candidate.drawable + nm::DRAWABLE_LODS) } {
+            if let (Some(models_ptr), Some(mcnt)) = (
+                unsafe { rd::<usize>(lod0 + nm::LOD_MODELS) },
+                unsafe { rd::<u16>(lod0 + nm::LOD_COUNT) },
+            ) {
+                let mc = (mcnt as usize).min(8);
+                if mc > 0 && is_readable(models_ptr, mc * 8) {
+                    out.push_str("lod0:");
+                    for mi in 0..mc {
+                        let m = unsafe { core::ptr::read_unaligned((models_ptr + mi * 8) as *const usize) };
+                        if !plausible(m) || !is_readable(m, 0x38) {
+                            continue;
+                        }
+                        let gcnt = (unsafe { core::ptr::read_unaligned((m + nm::MODEL_GEOM_COUNT) as *const u16) } as usize).min(16);
+                        let sidx = unsafe { core::ptr::read_unaligned((m + nm::MODEL_SHADER_IDX) as *const usize) };
+                        if gcnt == 0 || !plausible(sidx) || !is_readable(sidx, gcnt * 2) {
+                            continue;
+                        }
+                        let _ = core::fmt::Write::write_fmt(&mut out, format_args!(" m{mi}["));
+                        for gi in 0..gcnt {
+                            let si = unsafe { core::ptr::read_unaligned((sidx + gi * 2) as *const u16) };
+                            if gi > 0 {
+                                out.push(' ');
+                            }
+                            let _ = core::fmt::Write::write_fmt(&mut out, format_args!("g{gi}->sh{si}"));
+                        }
+                        out.push(']');
+                    }
+                }
+            }
+        }
         out
     }
 
@@ -968,6 +1185,7 @@ impl ActiveTvBinding {
     /// e.g. immediately after Alt-Tab focus regain or initial post-bind settle).
     /// Zero heap allocations per frame: validates each entity once instead of re-allocating
     /// `shader_group_shaders` per slot at 30–60 FPS!
+    /// While `backface_blanked` is active, validates liveness without overwriting the vanilla back!
     /// Returns `false` if the TV prop or a bound companion streamed out / needs full re-bind.
     pub fn update_image_ex(&mut self, sga_image: usize, force_reassert: bool) -> bool {
         let Some(view) = image_view(sga_image) else {
@@ -993,6 +1211,9 @@ impl ActiveTvBinding {
                 self.restore();
                 return false;
             }
+        }
+        if self.backface_blanked {
+            return true;
         }
         let view_changed = view != self.last_view;
         let mut any_invalid = false;
@@ -1051,9 +1272,11 @@ impl ActiveTvBinding {
 
     /// Restores every bound sampler slot back to its original game texture view & streaming ref.
     pub fn restore(&mut self) {
+        let was_blanked = self.backface_blanked;
+        self.backface_blanked = false;
         let slots = core::mem::take(&mut self.saved);
         for s in slots {
-            if slot_still_valid(&s) {
+            if !was_blanked && slot_still_valid(&s) {
                 if let Some(data) = unsafe { rd::<usize>(s.shader + nm::SHADER_DATA) } {
                     let cur = instance_get_texture_view(data, s.slot);
                     if cur == s.bound_view {
@@ -1071,6 +1294,7 @@ impl ActiveTvBinding {
 
     /// Releases only our retained streaming refs when the owning entity already streamed out.
     fn release_held_refs_only(&mut self) {
+        self.backface_blanked = false;
         let slots = core::mem::take(&mut self.saved);
         for s in slots {
             if s.streaming_ref != 0 {

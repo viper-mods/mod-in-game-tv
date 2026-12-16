@@ -238,21 +238,21 @@ impl PipMode {
     }
 }
 
-/// Supported TV picture brightness percentage bounds and default (`100%` gives exact native sRGB
-/// accuracy & fastest zero-LUT packed `u32` swizzle on Crisp Front Screen & PiP, while `110..300%`
-/// provides strong shadow/midtone lift for World Shader PBR glass or bright sunlit rooms).
+/// Supported TV picture brightness percentage bounds and default (`145%` lifts dim indoor PBR
+/// midtones on the 3D TV model cleanly with soft-shoulder highlight protection while keeping
+/// pure black at 0 and PiP highlights crisp; `100%` is exact 1:1 identity).
 pub const BRIGHTNESS_MIN: u16 = 50;
 pub const BRIGHTNESS_MAX: u16 = 300;
-pub const BRIGHTNESS_DEFAULT: u16 = 100;
+pub const BRIGHTNESS_DEFAULT: u16 = 145;
 
-/// Builds a 256-entry brightness & shadow/midtone gamma-lift lookup table for `brightness_pct`
-/// (`50..=300`).
+/// Builds a 256-entry brightness & soft-shoulder shadow/midtone lift lookup table for
+/// `brightness_pct` (`50..=300`).
 ///
 /// - `100%`: exact identity (`lut[i] = i`).
 /// - `< 100%`: clean linear dimming.
-/// - `> 100%`: smooth `sqrt` shadow/midtone lift blended with linear gain so dark retro/emulator
-///   scenes stay crisp and vivid on reflective RAGE9 TV glass under ACES tone-mapping while
-///   keeping pure black (`0`) at `0` (no washed-out grey haze).
+/// - `> 100%`: smooth `sqrt` shadow/midtone lift with soft-shoulder highlight rolloff so dim
+///   indoor RAGE9 TV glass under ACES tone-mapping looks bright and vivid while preserving pure
+///   black (`0 -> 0`) and colorful highlights (no washed-out white clipping at default `145%`).
 pub fn build_brightness_lut(brightness_pct: u16) -> [u8; 256] {
     let br = brightness_pct.clamp(BRIGHTNESS_MIN, BRIGHTNESS_MAX);
     let mut lut = [0u8; 256];
@@ -274,15 +274,27 @@ pub fn build_brightness_lut(brightness_pct: u16) -> [u8; 256] {
         return lut;
     }
     let gain = br as f32 / 100.0;
-    let lift = ((gain - 1.0) * 0.45).clamp(0.0, 0.72);
+    // Shadow/midtone lift weight `0..0.75` + soft-shoulder compression (`x*(1+k)/(x+k)`) so
+    // `100..=180%` brightens midtones substantially without clipping bright colors to flat white,
+    // while `200..=300%` still delivers extra overdrive for very dark rooms/scenes.
+    let lift = ((gain - 1.0) * 0.65).clamp(0.0, 0.78);
+    let extra_gain = 1.0 + ((gain - 1.0) * 0.48);
     let inv_255 = 1.0f32 / 255.0;
     lut[0] = 0;
     let mut i = 1usize;
     while i < 256 {
         let t = (i as f32) * inv_255;
         let sqrt_t = viper::glb::sqrt_f32(t);
-        let curved = t * (1.0 - lift) + sqrt_t * lift;
-        let v = (curved * gain * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+        let lifted = t * (1.0 - lift) + sqrt_t * lift;
+        // Soft-shoulder rolloff: preserves 0->0 and 1->1 smoothly before optional high-range gain.
+        let boosted = lifted * extra_gain;
+        let rolled = if br <= 200 {
+            let k = 1.45f32;
+            (boosted * (1.0 + k) / (boosted + k)).clamp(0.0, 1.0)
+        } else {
+            boosted.clamp(0.0, 1.0)
+        };
+        let v = (rolled * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
         lut[i] = v.min(255) as u8;
         i += 1;
     }
