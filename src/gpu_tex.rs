@@ -22,6 +22,8 @@ use viper_rt::link::game_addr;
 pub const TV_PIP_IMAGE_ID: u32 = 0x5456_0001;
 /// Dimmed theater backdrop shown behind the zoomed PiP screen when Focus Mode is active.
 pub const TV_PIP_BACKDROP_ID: u32 = 0x5456_0002;
+/// Post-TAA Crisp Front Screen image ID projected onto the front bezel of the locked in-world TV.
+pub const TV_WORLD_SCREEN_ID: u32 = 0x5456_0003;
 /// Centered 88.3% 16:9 theater viewport (1920x1080 UI coordinates) for PiP Focus / Emulator Zoom.
 pub const PIP_FOCUS_ZOOM_RECT: ImageRect = ImageRect {
     x: 112.0,
@@ -236,11 +238,12 @@ impl PipMode {
     }
 }
 
-/// Supported TV picture brightness percentage bounds and default (`140%` lifts ACES-tone-mapped
-/// reflective in-game TV glass so dark/midtone scenes look bright and vibrant out of the box).
+/// Supported TV picture brightness percentage bounds and default (`100%` gives exact native sRGB
+/// accuracy & fastest zero-LUT packed `u32` swizzle on Crisp Front Screen & PiP, while `110..300%`
+/// provides strong shadow/midtone lift for World Shader PBR glass or bright sunlit rooms).
 pub const BRIGHTNESS_MIN: u16 = 50;
 pub const BRIGHTNESS_MAX: u16 = 300;
-pub const BRIGHTNESS_DEFAULT: u16 = 140;
+pub const BRIGHTNESS_DEFAULT: u16 = 100;
 
 /// Builds a 256-entry brightness & shadow/midtone gamma-lift lookup table for `brightness_pct`
 /// (`50..=300`).
@@ -620,6 +623,8 @@ pub struct TvGpuSurface {
     pip_shown: bool,
     pip_backdrop_rt: Option<RuntimeTexture>,
     pip_backdrop_shown: bool,
+    world_screen_shown: bool,
+    last_world_rect: Option<ImageRect>,
 }
 
 impl TvGpuSurface {
@@ -637,6 +642,8 @@ impl TvGpuSurface {
             pip_shown: false,
             pip_backdrop_rt: None,
             pip_backdrop_shown: false,
+            world_screen_shown: false,
+            last_world_rect: None,
         }
     }
 
@@ -896,6 +903,83 @@ impl TvGpuSurface {
         true
     }
 
+    /// Ensures our shared Scaleform `RuntimeTexture` TXD is ready and points slot 0 at our live
+    /// double-buffered `SgaImage` (`front_image()`), returning `(dict, tex_hash)`.
+    fn ensure_ui_txd(&mut self, g: &Game<'_>) -> Option<(TextureDict, u32)> {
+        if !self.is_ready() {
+            return None;
+        }
+        if self.pip_rt.is_none() {
+            let seed = vec![0u8; 4 * 4 * 4];
+            if let Ok(rt) = g.create_texture("viper_in_game_tv_pip", 4, 4, &seed) {
+                self.pip_rt = Some(rt);
+            }
+        }
+        let rt = self.pip_rt?;
+        if !rt.is_ready(g) {
+            return None;
+        }
+        let dict = rt.dict(g)?;
+        let d_ptr = engine::txd_dict(dict.slot());
+        if !plausible(d_ptr) {
+            return None;
+        }
+        let entries = unsafe { engine::txd_entries(d_ptr) };
+        let &(tex_hash, _) = entries.first()?;
+        let prev = unsafe { engine::txd_set(d_ptr, 0, self.front_image()) };
+        if self.pip_orig_tex.is_none() {
+            self.pip_orig_tex = Some((dict, prev));
+        }
+        Some((dict, tex_hash))
+    }
+
+    fn restore_ui_txd_if_unused(&mut self) {
+        if !self.pip_shown && !self.world_screen_shown {
+            if let Some((dict, orig)) = self.pip_orig_tex.take() {
+                let d_ptr = engine::txd_dict(dict.slot());
+                if plausible(d_ptr) {
+                    unsafe { engine::txd_set(d_ptr, 0, orig) };
+                }
+            }
+        }
+    }
+
+    /// Refreshes the shared TXD slot 0 to our newest flipped `front_image()` whenever either
+    /// Crisp Front Screen or PiP is visible (zero Scaleform `Loader` reload!).
+    pub fn refresh_ui_front_image(&mut self, g: &Game<'_>) {
+        if self.pip_shown || self.world_screen_shown {
+            let _ = self.ensure_ui_txd(g);
+        }
+    }
+
+    /// Updates the post-TAA Crisp Front Screen projected onto the locked TV's front bezel!
+    /// Only invokes `show_image` when first shown or when the stabilized rect changes (zero
+    /// Scaleform `Loader` churn while standing still or in Focus Mode!).
+    pub fn sync_world_screen(&mut self, g: &Game<'_>, rect: Option<ImageRect>) -> Result<()> {
+        let Some(rect) = rect.filter(|_| self.is_ready()) else {
+            self.hide_world_screen(g);
+            return Ok(());
+        };
+        let Some((dict, tex_hash)) = self.ensure_ui_txd(g) else {
+            return Ok(());
+        };
+        if !self.world_screen_shown || self.last_world_rect != Some(rect) {
+            let _ = g.show_image(TV_WORLD_SCREEN_ID, dict, tex_hash, rect);
+            self.world_screen_shown = true;
+            self.last_world_rect = Some(rect);
+        }
+        Ok(())
+    }
+
+    pub fn hide_world_screen(&mut self, g: &Game<'_>) {
+        if self.world_screen_shown {
+            g.hide_image(TV_WORLD_SCREEN_ID);
+            self.world_screen_shown = false;
+        }
+        self.last_world_rect = None;
+        self.restore_ui_txd_if_unused();
+    }
+
     /// Updates the Scaleform Picture-in-Picture overlay to display the current live `front_image`,
     /// smoothly zooming to the centered 88% Theater viewport (`zoom_t: 0.0..=1.0`) with a dimmed
     /// backdrop when Focus / Emulator Pass-Through Mode is active!
@@ -946,33 +1030,9 @@ impl TvGpuSurface {
         }
 
         // 2. Live PiP video surface (pushed AFTER backdrop so it always draws on top!).
-        if self.pip_rt.is_none() {
-            let seed = vec![0u8; 4 * 4 * 4];
-            if let Ok(rt) = g.create_texture("viper_in_game_tv_pip", 4, 4, &seed) {
-                self.pip_rt = Some(rt);
-            }
-        }
-        let Some(rt) = self.pip_rt else {
+        let Some((dict, tex_hash)) = self.ensure_ui_txd(g) else {
             return Ok(());
         };
-        if !rt.is_ready(g) {
-            return Ok(());
-        }
-        let Some(dict) = rt.dict(g) else {
-            return Ok(());
-        };
-        let d_ptr = engine::txd_dict(dict.slot());
-        if !plausible(d_ptr) {
-            return Ok(());
-        }
-        let entries = unsafe { engine::txd_entries(d_ptr) };
-        let Some(&(tex_hash, _)) = entries.first() else {
-            return Ok(());
-        };
-        let prev = unsafe { engine::txd_set(d_ptr, 0, self.front_image()) };
-        if self.pip_orig_tex.is_none() {
-            self.pip_orig_tex = Some((dict, prev));
-        }
         let _ = g.show_image(TV_PIP_IMAGE_ID, dict, tex_hash, rect);
         self.pip_shown = true;
         Ok(())
@@ -987,15 +1047,11 @@ impl TvGpuSurface {
             g.hide_image(TV_PIP_BACKDROP_ID);
             self.pip_backdrop_shown = false;
         }
-        if let Some((dict, orig)) = self.pip_orig_tex.take() {
-            let d_ptr = engine::txd_dict(dict.slot());
-            if plausible(d_ptr) {
-                unsafe { engine::txd_set(d_ptr, 0, orig) };
-            }
-        }
+        self.restore_ui_txd_if_unused();
     }
 
     pub fn shutdown(&mut self, g: &Game<'_>) {
+        self.hide_world_screen(g);
         self.hide_pip(g);
         if let Some(rt) = self.pip_rt.take() {
             rt.release(g);

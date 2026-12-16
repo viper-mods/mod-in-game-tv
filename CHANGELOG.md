@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.1.10
+
+- **NEW Default Render Mode: Crisp Front Screen (Post-TAA, Zero Ghosting, Full Vivid Brightness)**:
+  - Solves the root cause of TAA/DLSS/FSR temporal ghosting, slow-motion smearing, ACES PBR glass darkening, and back-of-TV bleed on static TV prop shaders by projecting the live 60 FPS `SgaImage` post-TAA onto the exact 3D front bezel of the locked TV prop (matching PiP's instant responsiveness and vivid brightness!).
+  - **Strictly Front-Side Only**: Back-face culled (`dot(to_cam, front_normal) >= 0.42`) so the video NEVER appears on the back of the TV, with `Hits::MAP` wall/door occlusion raycasting (never bleeds through walls/floors) and integer-pixel jitter stabilization (`1.5 px` deadzone for zero Scaleform `Loader` flicker).
+  - **Works Immediately Even When GTA VI's Vanilla TV Is OFF**: No need to press GTA VI's native "Turn on TV" prompt, and GTA VI's native TV script can never dim or time out the display!
+- **Optional `World Shader (PBR Prop)` Mode Preserved & Polished**:
+  - Switchable anytime via **Picture, PiP & Performance -> TV Render Mode** (or `viper_in_game_tv.ui.html`).
+  - Eliminated redundant `T10` companion double-binding on `Jason TV #868e` (`0x5e8929157760868e`) when `Shader #2 of 7` (`sh[2]`) is already bound in `AutoScreen`.
+
 ## v0.1.9
 
 - **Auto-Bind `Shader #2 of 7` on Jason's Living Room TV (`0x5e8929157760868e`)**:
