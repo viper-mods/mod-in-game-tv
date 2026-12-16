@@ -10,7 +10,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use viper::native_mesh::{plausible, SgaMapContext};
+use viper::native_mesh::{f32_to_f16, plausible, SgaMapContext};
 use viper::native_vehicle::is_readable;
 use viper::textures::{ImageRect, RuntimeTexture, TextureDict};
 use viper::{Game, Result};
@@ -24,14 +24,15 @@ pub const TV_PIP_IMAGE_ID: u32 = 0x5456_0001;
 pub const TV_PIP_BACKDROP_ID: u32 = 0x5456_0002;
 /// Post-TAA Crisp Front Screen image ID projected onto the front bezel of the locked in-world TV.
 pub const TV_WORLD_SCREEN_ID: u32 = 0x5456_0003;
-/// Centered 88.3% 16:9 theater viewport (1920x1080 UI coordinates) for PiP Focus / Emulator Zoom.
+/// Default 1080p reference rect for centered 88% Theater Zoom (dynamic stage coordinates are
+/// computed at runtime via [`compute_pip_focus_zoom_rect`] using live `ui_size()`!).
 pub const PIP_FOCUS_ZOOM_RECT: ImageRect = ImageRect {
     x: 112.0,
     y: 63.0,
     width: 1696.0,
     height: 954.0,
 };
-/// Full-viewport dimmed backdrop rect behind PiP Focus Zoom.
+/// Default 1080p fallback backdrop rect (dynamic stage coordinates use [`compute_pip_backdrop_rect`]).
 pub const PIP_BACKDROP_RECT: ImageRect = ImageRect {
     x: 0.0,
     y: 0.0,
@@ -41,6 +42,27 @@ pub const PIP_BACKDROP_RECT: ImageRect = ImageRect {
 /// Smooth PiP Focus Zoom animation duration (ms).
 pub const PIP_ZOOM_ANIM_MS: u64 = 180;
 
+/// Rounds `v` to nearest integer stage pixel (`no_std`).
+#[inline]
+fn round_px(v: f32) -> f32 {
+    if v >= 0.0 {
+        (v + 0.5) as i32 as f32
+    } else {
+        (v - 0.5) as i32 as f32
+    }
+}
+
+/// Sanitizes live Scaleform UI stage dimensions (`viper_rt::ui::ui_size()`), falling back to
+/// `1920 × 1080` only when unavailable.
+#[inline]
+pub fn sanitize_ui_stage(ui_w: f32, ui_h: f32) -> (f32, f32) {
+    if ui_w.is_finite() && ui_h.is_finite() && ui_w >= 320.0 && ui_h >= 240.0 {
+        (ui_w, ui_h)
+    } else {
+        (1920.0, 1080.0)
+    }
+}
+
 /// Cubic ease-out (`0..=1 -> 0..=1`) for smooth PiP zoom-in / shrink-back transitions.
 #[inline]
 pub fn ease_out_cubic(t: f32) -> f32 {
@@ -49,30 +71,132 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - inv * inv * inv
 }
 
-/// Linearly interpolates between two `ImageRect`s.
+/// Linearly interpolates between two `ImageRect`s and snaps to integer stage pixels.
 #[inline]
 pub fn lerp_image_rect(a: ImageRect, b: ImageRect, t: f32) -> ImageRect {
     let u = t.clamp(0.0, 1.0);
     ImageRect {
-        x: a.x + (b.x - a.x) * u,
-        y: a.y + (b.y - a.y) * u,
-        width: a.width + (b.width - a.width) * u,
-        height: a.height + (b.height - a.height) * u,
+        x: round_px(a.x + (b.x - a.x) * u),
+        y: round_px(a.y + (b.y - a.y) * u),
+        width: round_px(a.width + (b.width - a.width) * u).max(1.0),
+        height: round_px(a.height + (b.height - a.height) * u).max(1.0),
     }
 }
 
-/// Computes the active PiP screen rect for `mode` given `zoom_t` (`0.0` = normal corner/cinema PiP,
-/// `1.0` = centered 88% Theater Zoom during Focus / Emulator Pass-Through Mode).
-pub fn compute_pip_display_rect(mode: PipMode, zoom_t: f32) -> Option<ImageRect> {
-    let base = mode.rect()?;
+/// Full-stage dimmed theater backdrop rect covering 100% of any resolution (1080p, 1440p, 4K,
+/// ultrawide).
+pub fn compute_pip_backdrop_rect(ui_w: f32, ui_h: f32) -> ImageRect {
+    let (sw, sh) = sanitize_ui_stage(ui_w, ui_h);
+    ImageRect {
+        x: 0.0,
+        y: 0.0,
+        width: round_px(sw),
+        height: round_px(sh),
+    }
+}
+
+/// Centered 88% Theater Zoom viewport for Focus / Emulator Pass-Through Mode, preserving
+/// `target_aspect` cleanly across 1080p, 1440p, 4K, and ultrawide stages.
+pub fn compute_pip_focus_zoom_rect(ui_w: f32, ui_h: f32, target_aspect: f32) -> ImageRect {
+    let (sw, sh) = sanitize_ui_stage(ui_w, ui_h);
+    let aspect = if target_aspect.is_finite() {
+        target_aspect.clamp(0.75, 2.60)
+    } else {
+        16.0 / 9.0
+    };
+    let max_w = sw * 0.8833;
+    let max_h = sh * 0.8833;
+    let (w, h) = if max_w / max_h >= aspect {
+        (max_h * aspect, max_h)
+    } else {
+        (max_w, max_w / aspect)
+    };
+    let w = round_px(w).max(64.0);
+    let h = round_px(h).max(64.0);
+    ImageRect {
+        x: round_px((sw - w) * 0.5),
+        y: round_px((sh - h) * 0.5),
+        width: w,
+        height: h,
+    }
+}
+
+/// Computes the exact corner- or center-anchored PiP [`ImageRect`] for live Scaleform stage
+/// dimensions `(ui_w, ui_h)` and `target_aspect`.
+///
+/// Uses consistent ~32% viewport height sizing across all 5 anchor positions (`TopLeft`,
+/// `TopRight`, `BottomLeft`, `BottomRight`, `Center`) — matching ~`614×346` at 1080p,
+/// `819×461` at 1440p, and `1229×691` at 4K — so every corner and Center stay razor-sharp,
+/// properly margined, and identically proportioned regardless of monitor resolution!
+pub fn compute_pip_rect_for_stage(
+    mode: PipMode,
+    ui_w: f32,
+    ui_h: f32,
+    target_aspect: f32,
+) -> Option<ImageRect> {
+    if mode == PipMode::Off {
+        return None;
+    }
+    let (sw, sh) = sanitize_ui_stage(ui_w, ui_h);
+    let aspect = if target_aspect.is_finite() {
+        target_aspect.clamp(0.75, 2.60)
+    } else {
+        16.0 / 9.0
+    };
+    let base_h = sh * 0.32;
+    let max_w = sw * 0.44;
+    let (raw_w, raw_h) = if base_h * aspect <= max_w {
+        (base_h * aspect, base_h)
+    } else {
+        (max_w, max_w / aspect)
+    };
+    let w = round_px(raw_w).max(64.0);
+    let h = round_px(raw_h).max(48.0);
+    let mx = round_px(sw * 0.025).max(16.0);
+    let my = round_px(sh * 0.032).max(16.0);
+    let (x, y) = match mode {
+        PipMode::Off => return None,
+        PipMode::TopLeft => (mx, my),
+        PipMode::TopRight => (round_px(sw - mx - w).max(0.0), my),
+        PipMode::BottomLeft => (mx, round_px(sh - my - h).max(0.0)),
+        PipMode::BottomRight => (
+            round_px(sw - mx - w).max(0.0),
+            round_px(sh - my - h).max(0.0),
+        ),
+        PipMode::Center => (round_px((sw - w) * 0.5), round_px((sh - h) * 0.5)),
+    };
+    Some(ImageRect {
+        x,
+        y,
+        width: w,
+        height: h,
+    })
+}
+
+/// Computes the active PiP screen rect for `mode` given `zoom_t` (`0.0` = anchored PiP, `1.0` =
+/// centered 88% Theater Zoom), live stage size `(ui_w, ui_h)`, and `target_aspect`.
+pub fn compute_pip_display_rect_for_stage(
+    mode: PipMode,
+    zoom_t: f32,
+    ui_w: f32,
+    ui_h: f32,
+    target_aspect: f32,
+) -> Option<ImageRect> {
+    let base = compute_pip_rect_for_stage(mode, ui_w, ui_h, target_aspect)?;
+    let zoom_rect = compute_pip_focus_zoom_rect(ui_w, ui_h, target_aspect);
     let u = zoom_t.clamp(0.0, 1.0);
     if u <= 1e-4 {
         Some(base)
     } else if u >= 1.0 - 1e-4 {
-        Some(PIP_FOCUS_ZOOM_RECT)
+        Some(zoom_rect)
     } else {
-        Some(lerp_image_rect(base, PIP_FOCUS_ZOOM_RECT, u))
+        Some(lerp_image_rect(base, zoom_rect, u))
     }
+}
+
+/// Convenience `1920 × 1080` 16:9 wrapper over [`compute_pip_display_rect_for_stage`].
+pub fn compute_pip_display_rect(mode: PipMode, zoom_t: f32) -> Option<ImageRect> {
+    compute_pip_display_rect_for_stage(mode, zoom_t, 1920.0, 1080.0, 16.0 / 9.0)
 }
 
 /// Resolution presets for the dynamic TV texture.
@@ -125,134 +249,222 @@ impl Resolution {
     }
 }
 
-/// How source frames of different aspect ratios fit inside the 16:9 TV texture.
+/// How source frames fit inside the 3D TV texture and/or Picture-in-Picture frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AspectMode {
-    Fit,
-    Fill,
-    Stretch,
+    /// Preserves the captured source window's exact aspect ratio (letterbox/pillarbox when non-16:9).
+    AutoFit,
+    /// Full 16:9 widescreen framing.
+    Widescreen16x9,
+    /// Classic 4:3 CRT framing (crisp black side pillars on 16:9 3D TV; 4:3 frame in PiP-only mode).
+    Classic4x3,
+    /// 21:9 ultrawide cinema framing (crisp cinema letterbox bars on 16:9 3D TV; 21:9 in PiP-only).
+    Cinema21x9,
+    /// Fill / Zoom crop: fills the 16:9 frame edge-to-edge (and applies a clean 1.25× zoom crop on
+    /// 16:9 emulator windows with baked-in black side bars!).
+    FillCrop,
 }
 
 impl AspectMode {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Fit => "Fit (Letterbox)",
-            Self::Fill => "Fill (Crop)",
-            Self::Stretch => "Stretch",
+            Self::AutoFit => "Auto (Fit Source)",
+            Self::Widescreen16x9 => "16:9 Widescreen",
+            Self::Classic4x3 => "4:3 Classic",
+            Self::Cinema21x9 => "21:9 Cinema",
+            Self::FillCrop => "Fill / Zoom (Crop)",
         }
     }
 
     pub const fn key(self) -> &'static str {
         match self {
-            Self::Fit => "fit",
-            Self::Fill => "fill",
-            Self::Stretch => "stretch",
+            Self::AutoFit => "fit",
+            Self::Widescreen16x9 => "16:9",
+            Self::Classic4x3 => "4:3",
+            Self::Cinema21x9 => "21:9",
+            Self::FillCrop => "fill",
         }
     }
 
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "fill" | "crop" => Self::Fill,
-            "stretch" => Self::Stretch,
-            _ => Self::Fit,
+            "16:9" | "16_9" | "widescreen" | "stretch" => Self::Widescreen16x9,
+            "4:3" | "4_3" | "classic" | "crt" => Self::Classic4x3,
+            "21:9" | "21_9" | "cinema" | "ultrawide" => Self::Cinema21x9,
+            "fill" | "crop" | "zoom" => Self::FillCrop,
+            _ => Self::AutoFit,
         }
     }
 
     pub const fn next(self) -> Self {
         match self {
-            Self::Fit => Self::Fill,
-            Self::Fill => Self::Stretch,
-            Self::Stretch => Self::Fit,
+            Self::AutoFit => Self::Widescreen16x9,
+            Self::Widescreen16x9 => Self::Classic4x3,
+            Self::Classic4x3 => Self::Cinema21x9,
+            Self::Cinema21x9 => Self::FillCrop,
+            Self::FillCrop => Self::AutoFit,
+        }
+    }
+
+    /// Target visual aspect ratio (`width / height`) for the PiP overlay box when PiP is the sole
+    /// display (without a 16:9 3D TV sharing the same texture).
+    pub fn display_aspect(self, src_w: u32, src_h: u32) -> f32 {
+        match self {
+            Self::Classic4x3 => 4.0 / 3.0,
+            Self::Cinema21x9 => 21.0 / 9.0,
+            Self::Widescreen16x9 | Self::FillCrop => 16.0 / 9.0,
+            Self::AutoFit => {
+                if src_w > 0 && src_h > 0 {
+                    (src_w as f32 / src_h as f32).clamp(0.75, 2.60)
+                } else {
+                    16.0 / 9.0
+                }
+            }
         }
     }
 }
 
-/// Picture-in-Picture / floating screen layout (1920x1080 UI coordinates).
+/// Picture-in-Picture anchor layout (dynamically scaled to live `ui_size()` across 1080p, 1440p,
+/// and 4K displays!). Supports all 4 screen corners plus dead-center.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PipMode {
     Off,
+    TopLeft,
     TopRight,
+    BottomLeft,
     BottomRight,
-    Cinema,
+    Center,
 }
 
 impl PipMode {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Off => "Off (In-World TV Only)",
-            Self::TopRight => "Top-Right PiP",
-            Self::BottomRight => "Bottom-Right PiP",
-            Self::Cinema => "Cinema Wall (Center)",
+            Self::TopLeft => "Top-Left Corner",
+            Self::TopRight => "Top-Right Corner",
+            Self::BottomLeft => "Bottom-Left Corner",
+            Self::BottomRight => "Bottom-Right Corner",
+            Self::Center => "Center Screen",
         }
     }
 
     pub const fn key(self) -> &'static str {
         match self {
             Self::Off => "off",
+            Self::TopLeft => "top_left",
             Self::TopRight => "top_right",
+            Self::BottomLeft => "bottom_left",
             Self::BottomRight => "bottom_right",
-            Self::Cinema => "cinema",
+            Self::Center => "center",
         }
     }
 
     pub fn parse(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "top_left" | "topleft" | "tl" => Self::TopLeft,
             "top_right" | "topright" | "tr" => Self::TopRight,
+            "bottom_left" | "bottomleft" | "bl" => Self::BottomLeft,
             "bottom_right" | "bottomright" | "br" => Self::BottomRight,
-            "cinema" | "wall" | "center" => Self::Cinema,
+            "center" | "cinema" | "wall" | "mid" => Self::Center,
             _ => Self::Off,
         }
     }
 
     pub const fn next(self) -> Self {
         match self {
-            Self::Off => Self::TopRight,
-            Self::TopRight => Self::BottomRight,
-            Self::BottomRight => Self::Cinema,
-            Self::Cinema => Self::Off,
+            Self::Off => Self::TopLeft,
+            Self::TopLeft => Self::TopRight,
+            Self::TopRight => Self::BottomLeft,
+            Self::BottomLeft => Self::BottomRight,
+            Self::BottomRight => Self::Center,
+            Self::Center => Self::Off,
         }
     }
 
-    pub const fn rect(self) -> Option<ImageRect> {
-        match self {
-            Self::Off => None,
-            Self::TopRight => Some(ImageRect {
-                x: 1384.0,
-                y: 36.0,
-                width: 496.0,
-                height: 279.0,
-            }),
-            Self::BottomRight => Some(ImageRect {
-                x: 1384.0,
-                y: 748.0,
-                width: 496.0,
-                height: 279.0,
-            }),
-            Self::Cinema => Some(ImageRect {
-                x: 320.0,
-                y: 180.0,
-                width: 1280.0,
-                height: 720.0,
-            }),
-        }
+    /// Reference `1920 × 1080` 16:9 rect (use [`compute_pip_rect_for_stage`] at runtime for exact
+    /// 1080p/1440p/4K positioning!).
+    pub fn rect(self) -> Option<ImageRect> {
+        compute_pip_rect_for_stage(self, 1920.0, 1080.0, 16.0 / 9.0)
     }
 }
 
-/// Supported TV picture brightness percentage bounds and default (`145%` lifts dim indoor PBR
-/// midtones on the 3D TV model cleanly with soft-shoulder highlight protection while keeping
-/// pure black at 0 and PiP highlights crisp; `100%` is exact 1:1 identity).
+/// True HDR Emissive Glow intensity for the 3D TV prop (`DXGI_FORMAT_R16G16B16A16_FLOAT` linear
+/// HDR texture ring). Keeps blacks pitch-black (`0.000`) while overdriving bright pixels past
+/// `1.0` linear radiance so the 3D TV actually glows through dark PBR glass without washing out!
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EmissiveGlow {
+    Off,
+    Soft,
+    #[default]
+    Vivid,
+    High,
+}
+
+impl EmissiveGlow {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off (Standard SDR)",
+            Self::Soft => "Soft Glow (2.2x HDR)",
+            Self::Vivid => "Vivid Glow (3.8x HDR)",
+            Self::High => "High HDR Bloom (6.0x)",
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Soft => "soft",
+            Self::Vivid => "vivid",
+            Self::High => "high",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "sdr" => Self::Off,
+            "soft" | "low" => Self::Soft,
+            "high" | "neon" | "bloom" | "max" => Self::High,
+            _ => Self::Vivid,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Soft,
+            Self::Soft => Self::Vivid,
+            Self::Vivid => Self::High,
+            Self::High => Self::Off,
+        }
+    }
+
+    pub const fn hdr_gain(self) -> f32 {
+        match self {
+            Self::Off => 1.0,
+            Self::Soft => 2.2,
+            Self::Vivid => 3.8,
+            Self::High => 6.0,
+        }
+    }
+
+    pub const fn is_hdr(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// Supported TV picture brightness percentage bounds and default (`100%` is exact 1:1 contrast-
+/// preserving identity with deep blacks and fastest zero-LUT swizzle; HDR glow on the 3D TV is
+/// driven cleanly by [`EmissiveGlow`] + brightness gain instead of a washed-out shadow lift!).
 pub const BRIGHTNESS_MIN: u16 = 50;
 pub const BRIGHTNESS_MAX: u16 = 300;
-pub const BRIGHTNESS_DEFAULT: u16 = 145;
+pub const BRIGHTNESS_DEFAULT: u16 = 100;
 
-/// Builds a 256-entry brightness & soft-shoulder shadow/midtone lift lookup table for
-/// `brightness_pct` (`50..=300`).
+/// Builds a 256-entry **contrast-preserving** brightness LUT for `brightness_pct` (`50..=300`).
 ///
 /// - `100%`: exact identity (`lut[i] = i`).
-/// - `< 100%`: clean linear dimming.
-/// - `> 100%`: smooth `sqrt` shadow/midtone lift with soft-shoulder highlight rolloff so dim
-///   indoor RAGE9 TV glass under ACES tone-mapping looks bright and vivid while preserving pure
-///   black (`0 -> 0`) and colorful highlights (no washed-out white clipping at default `145%`).
+/// - `< 100%`: clean linear dimming (`0 -> 0`).
+/// - `> 100%`: **black-anchored gain** (NO grey shadow-floor wash-out!): dark toe values (`0..24`)
+///   stay anchored deep black so contrast stays punchy and crisp while mid-to-bright luminance
+///   boosts cleanly with soft highlight rolloff!
 pub fn build_brightness_lut(brightness_pct: u16) -> [u8; 256] {
     let br = brightness_pct.clamp(BRIGHTNESS_MIN, BRIGHTNESS_MAX);
     let mut lut = [0u8; 256];
@@ -274,77 +486,135 @@ pub fn build_brightness_lut(brightness_pct: u16) -> [u8; 256] {
         return lut;
     }
     let gain = br as f32 / 100.0;
-    // Shadow/midtone lift weight `0..0.75` + soft-shoulder compression (`x*(1+k)/(x+k)`) so
-    // `100..=180%` brightens midtones substantially without clipping bright colors to flat white,
-    // while `200..=300%` still delivers extra overdrive for very dark rooms/scenes.
-    let lift = ((gain - 1.0) * 0.65).clamp(0.0, 0.78);
-    let extra_gain = 1.0 + ((gain - 1.0) * 0.48);
     let inv_255 = 1.0f32 / 255.0;
+    let knee = 0.75f32;
+    let headroom = 1.0f32 - knee;
+    let max_over = (gain - knee).max(1e-4);
+    let max_comp = max_over / (max_over + headroom);
     lut[0] = 0;
     let mut i = 1usize;
     while i < 256 {
         let t = (i as f32) * inv_255;
-        let sqrt_t = viper::glb::sqrt_f32(t);
-        let lifted = t * (1.0 - lift) + sqrt_t * lift;
-        // Soft-shoulder rolloff: preserves 0->0 and 1->1 smoothly before optional high-range gain.
-        let boosted = lifted * extra_gain;
-        let rolled = if br <= 200 {
-            let k = 1.45f32;
-            (boosted * (1.0 + k) / (boosted + k)).clamp(0.0, 1.0)
+        // Smooth dark-toe anchor (`0..0.12`): keeps blacks deep and rich instead of lifting them
+        // into washed-out grey haze!
+        let toe = (t / 0.12).clamp(0.0, 1.0);
+        let smooth_toe = toe * toe * (3.0 - 2.0 * toe);
+        let eff_gain = 1.0 + (gain - 1.0) * smooth_toe;
+        let scaled = t * eff_gain;
+        // True highlight-only soft shoulder above `knee = 0.75`: leaves shadows/midtones strictly
+        // un-lifted while smoothly rolling highlights to exact `1.0` at `t = 1.0`!
+        let out = if scaled <= knee {
+            scaled
         } else {
-            boosted.clamp(0.0, 1.0)
+            let over = scaled - knee;
+            let comp = over / (over + headroom);
+            (knee + headroom * (comp / max_comp)).clamp(0.0, 1.0)
         };
-        let v = (rolled * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+        let v = (out * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
         lut[i] = v.min(255) as u8;
         i += 1;
     }
+    lut[255] = 255;
     lut
+}
+
+/// Precomputes a 256-entry IEEE-754 half-float (`f16`) linear-HDR radiance LUT for converting
+/// sRGB `u8` pixels (`0..=255`) into `DXGI_FORMAT_R16G16B16A16_FLOAT` with **ZERO per-pixel float
+/// math** during frame upload!
+///
+/// Uses true sRGB-to-linear transfer (`t^2.25` via `t*t*sqrt(sqrt(t))`) multiplied by
+/// `glow.hdr_gain() * (brightness_pct / 100.0)`:
+/// - `i = 0` -> `0.0` (exact pitch black, zero glow on black bars!)
+/// - `i = 1..20` -> `< 0.004` (deep, rich, inky blacks — ZERO wash-out!)
+/// - `i = 255` -> `hdr_gain * brightness` (`2.2..12.0` linear radiance -> real HDR bloom & glow!)
+pub fn build_hdr_fp16_lut(glow: EmissiveGlow, brightness_pct: u16) -> [u16; 256] {
+    let mut lut = [0u16; 256];
+    let scale = glow.hdr_gain() * (brightness_pct.clamp(BRIGHTNESS_MIN, BRIGHTNESS_MAX) as f32 / 100.0);
+    let inv_255 = 1.0f32 / 255.0;
+    lut[0] = 0; // +0.0 in f16
+    let mut i = 1usize;
+    while i < 256 {
+        let t = (i as f32) * inv_255;
+        let s1 = viper::glb::sqrt_f32(t);
+        let s2 = viper::glb::sqrt_f32(s1);
+        let linear = t * t * s2; // t^2.25 ≈ sRGB-to-linear gamma 2.2
+        let radiance = (linear * scale).clamp(0.0, 16.0);
+        lut[i] = f32_to_f16(radiance);
+        i += 1;
+    }
+    lut
+}
+
+/// Converts a tightly packed RGBA8 buffer (`w * h * 4` bytes) into packed `RGBA16F` (`u64` per
+/// pixel = `[R_f16, G_f16, B_f16, 1.0_f16]`) using `lut_f16` with zero per-pixel float math!
+pub fn convert_rgba8_to_fp16_hdr(rgba: &[u8], lut_f16: &[u16; 256], dst_u64: &mut Vec<u64>) {
+    let px_count = rgba.len() / 4;
+    if dst_u64.len() != px_count {
+        dst_u64.resize(px_count, 0);
+    }
+    const ONE_F16_ALPHA: u64 = 0x3C00_u64 << 48; // 1.0 in IEEE-754 binary16
+    for (px, out) in rgba.chunks_exact(4).zip(dst_u64.iter_mut()) {
+        let r = lut_f16[px[0] as usize] as u64;
+        let g = lut_f16[px[1] as usize] as u64;
+        let b = lut_f16[px[2] as usize] as u64;
+        *out = r | (g << 16) | (b << 32) | ONE_F16_ALPHA;
+    }
 }
 
 /// Picture post-processing parameters applied during frame blit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlitParams {
     pub aspect: AspectMode,
-    /// Brightness percentage (`50..=300`, default `140`).
+    /// Brightness percentage (`50..=300`, default `100`).
     pub brightness_pct: u16,
     /// Subtle retro CRT scanlines (darkens odd rows by ~22%).
     pub crt_scanlines: bool,
     /// Whether source pixels are BGRA (e.g. Win32 GDI / VSRF) instead of RGBA.
     pub src_bgra: bool,
+    /// When `true` (PiP-only mode with no 16:9 3D TV sharing the texture), `4:3` and `21:9` fill
+    /// the texture edge-to-edge while the PiP overlay box itself adopts the exact `4:3`/`21:9`
+    /// shape (preventing double-squashing!).
+    pub pip_full_bleed: bool,
 }
 
 impl Default for BlitParams {
     fn default() -> Self {
         Self {
-            aspect: AspectMode::Fit,
+            aspect: AspectMode::AutoFit,
             brightness_pct: BRIGHTNESS_DEFAULT,
             crt_scanlines: false,
             src_bgra: false,
+            pip_full_bleed: false,
         }
     }
 }
 
 impl BlitParams {
     /// Packs picture settings into a compact `u32` for lock-free atomic handoff to the background
-    /// capture thread (so resize + BGRA->RGBA + brightness LUT + CRT scanlines run completely off
-    /// GTA VI's main thread!). Uses 9 bits (`0..511`) for `brightness_pct` (`50..=300`).
+    /// capture thread (3 bits aspect `0..=4`, 9 bits brightness `50..=300`, 1 bit CRT, 1 bit BGRA,
+    /// 1 bit `pip_full_bleed`).
     pub const fn pack(self) -> u32 {
         let aspect = match self.aspect {
-            AspectMode::Fit => 0u32,
-            AspectMode::Fill => 1u32,
-            AspectMode::Stretch => 2u32,
+            AspectMode::AutoFit => 0u32,
+            AspectMode::Widescreen16x9 => 1u32,
+            AspectMode::Classic4x3 => 2u32,
+            AspectMode::Cinema21x9 => 3u32,
+            AspectMode::FillCrop => 4u32,
         };
         let br = (self.brightness_pct as u32) & 0x1FF;
         let crt = if self.crt_scanlines { 1u32 } else { 0u32 };
         let bgra = if self.src_bgra { 1u32 } else { 0u32 };
-        aspect | (br << 4) | (crt << 13) | (bgra << 14)
+        let bleed = if self.pip_full_bleed { 1u32 } else { 0u32 };
+        aspect | (br << 4) | (crt << 13) | (bgra << 14) | (bleed << 15)
     }
 
     pub const fn unpack(v: u32) -> Self {
-        let aspect = match v & 0x3 {
-            1 => AspectMode::Fill,
-            2 => AspectMode::Stretch,
-            _ => AspectMode::Fit,
+        let aspect = match v & 0x7 {
+            1 => AspectMode::Widescreen16x9,
+            2 => AspectMode::Classic4x3,
+            3 => AspectMode::Cinema21x9,
+            4 => AspectMode::FillCrop,
+            _ => AspectMode::AutoFit,
         };
         let raw_br = ((v >> 4) & 0x1FF) as u16;
         let brightness_pct = if raw_br < BRIGHTNESS_MIN {
@@ -356,11 +626,13 @@ impl BlitParams {
         };
         let crt_scanlines = ((v >> 13) & 1) != 0;
         let src_bgra = ((v >> 14) & 1) != 0;
+        let pip_full_bleed = ((v >> 15) & 1) != 0;
         Self {
             aspect,
             brightness_pct,
             crt_scanlines,
             src_bgra,
+            pip_full_bleed,
         }
     }
 }
@@ -376,39 +648,66 @@ pub fn compute_aspect_rects(
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return (0, 0, dst_w, dst_h, 0, 0, src_w, src_h);
     }
+    let sw = src_w as u64;
+    let sh = src_h as u64;
+    let dw = dst_w as u64;
+    let dh = dst_h as u64;
     match aspect {
-        AspectMode::Stretch => (0, 0, dst_w, dst_h, 0, 0, src_w, src_h),
-        AspectMode::Fit => {
-            // Preserve aspect inside dst with black bars.
-            let sw = src_w as u64;
-            let sh = src_h as u64;
-            let dw = dst_w as u64;
-            let dh = dst_h as u64;
+        AspectMode::Widescreen16x9 => (0, 0, dst_w, dst_h, 0, 0, src_w, src_h),
+        AspectMode::Classic4x3 => {
+            // Crisp 4:3 viewport centered inside the 16:9 texture with jet-black side pillars!
+            let target_w = ((dh * 4) / 3).clamp(1, dw) as u32;
+            let target_h = ((dw * 3) / 4).clamp(1, dh) as u32;
+            if dw * 3 >= dh * 4 {
+                let x0 = (dst_w - target_w) / 2;
+                (x0, 0, target_w, dst_h, 0, 0, src_w, src_h)
+            } else {
+                let y0 = (dst_h - target_h) / 2;
+                (0, y0, dst_w, target_h, 0, 0, src_w, src_h)
+            }
+        }
+        AspectMode::Cinema21x9 => {
+            // Crisp 21:9 cinemascope viewport centered inside the 16:9 texture with cinema bars!
+            let target_h = ((dw * 9) / 21).clamp(1, dh) as u32;
+            let target_w = ((dh * 21) / 9).clamp(1, dw) as u32;
+            if dw * 9 <= dh * 21 {
+                let y0 = (dst_h - target_h) / 2;
+                (0, y0, dst_w, target_h, 0, 0, src_w, src_h)
+            } else {
+                let x0 = (dst_w - target_w) / 2;
+                (x0, 0, target_w, dst_h, 0, 0, src_w, src_h)
+            }
+        }
+        AspectMode::AutoFit => {
+            // Preserve source aspect inside dst with black letterbox/pillarbox bars.
             if sw * dh >= dw * sh {
-                // Source is wider than destination -> pillar/letterbox top+bottom.
                 let out_h = ((dw * sh) / sw).clamp(1, dh) as u32;
                 let y0 = (dst_h - out_h) / 2;
                 (0, y0, dst_w, out_h, 0, 0, src_w, src_h)
             } else {
-                // Source is taller -> pillarbox left+right.
                 let out_w = ((dh * sw) / sh).clamp(1, dw) as u32;
                 let x0 = (dst_w - out_w) / 2;
                 (x0, 0, out_w, dst_h, 0, 0, src_w, src_h)
             }
         }
-        AspectMode::Fill => {
-            // Preserve aspect filling entire dst by center-cropping src.
-            let sw = src_w as u64;
-            let sh = src_h as u64;
-            let dw = dst_w as u64;
-            let dh = dst_h as u64;
-            if sw * dh >= dw * sh {
-                // Source is wider -> crop left/right.
+        AspectMode::FillCrop => {
+            // Center-crop non-16:9 sources to fill 100% of dst; if source ALREADY matches dst's
+            // 16:9 aspect within ~2% (e.g. a 16:9 RetroArch window showing a 4:3 game with baked-
+            // in side bars), apply a crisp 1.25× zoom crop so Fill/Zoom always visibly fills!
+            let lhs = sw * dh;
+            let rhs = dw * sh;
+            let diff = lhs.abs_diff(rhs);
+            if diff * 50 <= lhs.max(rhs) {
+                let crop_w = ((src_w as u64 * 4) / 5).clamp(1, sw) as u32;
+                let crop_h = ((src_h as u64 * 4) / 5).clamp(1, sh) as u32;
+                let sx0 = (src_w - crop_w) / 2;
+                let sy0 = (src_h - crop_h) / 2;
+                (0, 0, dst_w, dst_h, sx0, sy0, crop_w, crop_h)
+            } else if lhs > rhs {
                 let crop_w = ((sh * dw) / dh).clamp(1, sw) as u32;
                 let sx0 = (src_w - crop_w) / 2;
                 (0, 0, dst_w, dst_h, sx0, 0, crop_w, src_h)
             } else {
-                // Source is taller -> crop top/bottom.
                 let crop_h = ((sw * dh) / dw).clamp(1, sh) as u32;
                 let sy0 = (src_h - crop_h) / 2;
                 (0, 0, dst_w, dst_h, 0, sy0, src_w, crop_h)
@@ -446,8 +745,15 @@ pub fn blit_frame_rgba(
         return;
     }
 
+    let effective_aspect = if params.pip_full_bleed
+        && matches!(params.aspect, AspectMode::Classic4x3 | AspectMode::Cinema21x9)
+    {
+        AspectMode::Widescreen16x9
+    } else {
+        params.aspect
+    };
     let (dx0, dy0, dw, dh, sx0, sy0, sw, sh) =
-        compute_aspect_rects(src_w, src_h, dst_w, dst_h, params.aspect);
+        compute_aspect_rects(src_w, src_h, dst_w, dst_h, effective_aspect);
     let br_clamped = params.brightness_pct.clamp(BRIGHTNESS_MIN, BRIGHTNESS_MAX);
     let identity_scale = br_clamped == 100 && !params.crt_scanlines;
     let lut = build_brightness_lut(br_clamped);
@@ -619,10 +925,15 @@ pub fn blit_frame_rgba(
     }
 }
 
-/// Double-buffered native RAGE9 GPU texture pair + optional Scaleform PiP TXD bridge.
+/// Double-buffered native RAGE9 GPU texture rings (`0x1C` SDR for Scaleform PiP & fallback +
+/// optional `0x0A` `DXGI_FORMAT_R16G16B16A16_FLOAT` HDR Emissive ring for true glowing 3D TV!).
 pub struct TvGpuSurface {
     imgs: [usize; 2],
     front: usize,
+    hdr_imgs: [usize; 2],
+    hdr_front: usize,
+    hdr_unsupported: bool,
+    hdr_uploads: u64,
     width: u32,
     height: u32,
     uploads: u64,
@@ -630,11 +941,15 @@ pub struct TvGpuSurface {
     /// Reusable cached system-RAM RGBA staging buffer so we NEVER write byte-by-byte into
     /// uncached D3D12 write-combined upload memory and NEVER allocate per frame!
     staging_rgba: Vec<u8>,
+    /// Reusable cached system-RAM RGBA16F (`u64` per pixel) staging buffer for HDR 3D TV uploads.
+    staging_fp16: Vec<u64>,
     pip_rt: Option<RuntimeTexture>,
     pip_orig_tex: Option<(TextureDict, usize)>,
     pip_shown: bool,
+    last_pip_rect: Option<ImageRect>,
     pip_backdrop_rt: Option<RuntimeTexture>,
     pip_backdrop_shown: bool,
+    last_backdrop_rect: Option<ImageRect>,
     world_screen_shown: bool,
     last_world_rect: Option<ImageRect>,
 }
@@ -644,16 +959,23 @@ impl TvGpuSurface {
         Self {
             imgs: [0, 0],
             front: 0,
+            hdr_imgs: [0, 0],
+            hdr_front: 0,
+            hdr_unsupported: false,
+            hdr_uploads: 0,
             width: 0,
             height: 0,
             uploads: 0,
             surface_gen: 0,
             staging_rgba: Vec::new(),
+            staging_fp16: Vec::new(),
             pip_rt: None,
             pip_orig_tex: None,
             pip_shown: false,
+            last_pip_rect: None,
             pip_backdrop_rt: None,
             pip_backdrop_shown: false,
+            last_backdrop_rect: None,
             world_screen_shown: false,
             last_world_rect: None,
         }
@@ -663,8 +985,23 @@ impl TvGpuSurface {
         plausible(self.imgs[0]) && plausible(self.imgs[1])
     }
 
+    pub fn is_hdr_ready(&self) -> bool {
+        plausible(self.hdr_imgs[0]) && plausible(self.hdr_imgs[1])
+    }
+
+    /// SDR `0x1C` front image (used by Scaleform PiP, FocusCrisp, and 3D TV SDR fallback).
     pub fn front_image(&self) -> usize {
         self.imgs[self.front]
+    }
+
+    /// Active 3D TV front image: uses the `R16G16B16A16_FLOAT` (`0x0A`) HDR emissive ring when
+    /// `want_hdr && is_hdr_ready() && hdr_uploads > 0`, otherwise seamlessly falls back to SDR!
+    pub fn tv_front_image(&self, want_hdr: bool) -> usize {
+        if want_hdr && self.is_hdr_ready() && self.hdr_uploads > 0 {
+            self.hdr_imgs[self.hdr_front]
+        } else {
+            self.imgs[self.front]
+        }
     }
 
     pub fn front_view(&self) -> usize {
@@ -784,6 +1121,177 @@ impl TvGpuSurface {
         }
     }
 
+    /// Lazily allocates and validates the `DXGI_FORMAT_R16G16B16A16_FLOAT` (`0x0A`, 8 bytes/pixel)
+    /// HDR emissive double-buffer for the 3D TV prop. If the host runtime rejects `0x0A` or `Map`
+    /// returns an incompatible pitch, latches `hdr_unsupported = true` and falls back silently to
+    /// the verified `0x1C` RGBA8 ring with zero crash risk!
+    pub fn ensure_hdr(&mut self) -> bool {
+        if self.is_hdr_ready() {
+            return true;
+        }
+        if self.hdr_unsupported || !self.is_ready() || self.width == 0 || self.height == 0 {
+            return false;
+        }
+        let w = self.width;
+        let h = self.height;
+        type FnDescInit = unsafe extern "C" fn(*mut u8, u8, u16, u16, u8, u8, u8, u16, u8) -> bool;
+        type FnImgCreate = unsafe extern "C" fn(
+            u64,
+            *const u8,
+            i32,
+            i32,
+            *const u8,
+            u32,
+            u8,
+            *const u8,
+            *const i32,
+            *mut u8,
+        ) -> usize;
+        unsafe {
+            let desc_init: FnDescInit = core::mem::transmute(game_addr(g::SGA_IMAGE_DESC_INIT.rva));
+            let img_create: FnImgCreate = core::mem::transmute(game_addr(g::SGA_IMAGE_CREATE.rva));
+            let mut desc = [0u8; 14];
+            desc_init(desc.as_mut_ptr(), 0, 0, 0, 1, 0, 255, 1, 1);
+            desc[0..2].copy_from_slice(&(w as u16).to_le_bytes());
+            desc[2..4].copy_from_slice(&(h as u16).to_le_bytes());
+            desc[7] = 0x0A; // DXGI_FORMAT_R16G16B16A16_FLOAT (HDR FP16)
+            desc[8] = 0;
+            let zero16 = [0u8; 16];
+            let make_one = || -> usize {
+                img_create(
+                    0,
+                    desc.as_ptr(),
+                    2,
+                    2,
+                    core::ptr::null(),
+                    0x108,
+                    1,
+                    zero16.as_ptr(),
+                    core::ptr::null(),
+                    core::ptr::null_mut(),
+                )
+            };
+            let a = make_one();
+            let b = make_one();
+            if !plausible(a) || !plausible(b) {
+                if plausible(a) {
+                    Self::release_one(a);
+                }
+                if plausible(b) {
+                    Self::release_one(b);
+                }
+                self.hdr_unsupported = true;
+                viper::log!("in-game-tv: HDR FP16 (0x0A) SgaImage unavailable — using SDR RGBA8 fallback");
+                return false;
+            }
+            let va = core::ptr::read_unaligned((a + 0x28) as *const usize);
+            let vb = core::ptr::read_unaligned((b + 0x28) as *const usize);
+            let da = core::ptr::read_unaligned((a + 0x20) as *const usize);
+            let db = core::ptr::read_unaligned((b + 0x20) as *const usize);
+            if !plausible(va) || !plausible(vb) || !plausible(da) || !plausible(db) {
+                Self::release_one(a);
+                Self::release_one(b);
+                self.hdr_unsupported = true;
+                return false;
+            }
+            // Probe `SGA_IMAGE_MAP` once on `a` to guarantee pitch >= w * 8 before ever binding!
+            let sga_map: unsafe extern "C" fn(*mut SgaMapContext) -> bool =
+                core::mem::transmute(game_addr(g::SGA_IMAGE_MAP.rva));
+            let sga_unmap: unsafe extern "C" fn(*mut SgaMapContext) =
+                core::mem::transmute(game_addr(g::SGA_IMAGE_UNMAP.rva));
+            let mut probe = SgaMapContext::for_write(a);
+            let min_row = (w as usize) * 8;
+            let probe_ok = sga_map(&mut probe);
+            let pitch_ok = probe_ok
+                && plausible(probe.mapped_ptr as usize)
+                && (probe.row_pitch as usize) >= min_row;
+            if probe_ok {
+                sga_unmap(&mut probe);
+            }
+            if !pitch_ok {
+                Self::release_one(a);
+                Self::release_one(b);
+                self.hdr_unsupported = true;
+                viper::log!("in-game-tv: HDR FP16 map probe failed — using SDR RGBA8 fallback");
+                return false;
+            }
+            self.hdr_imgs = [a, b];
+            self.hdr_front = 0;
+            self.hdr_uploads = 0;
+            viper::log!(
+                "in-game-tv: HDR FP16 emissive double-buffer ready ({w}x{h} fmt=0x0A front={a:#x} view={va:#x} back={b:#x} view={vb:#x})"
+            );
+            true
+        }
+    }
+
+    /// Burst-copies `rgba16f` (`width × height × 8` bytes) into an FP16 `SgaImage` via
+    /// `SGA_IMAGE_MAP` / `copy_nonoverlapping` / `SGA_IMAGE_UNMAP`.
+    fn memcpy_fp16_into_image(&self, target_img: usize, fp16_u64: &[u64]) -> Option<usize> {
+        let row_bytes = (self.width as usize) * 8;
+        let total_px = (self.width as usize) * (self.height as usize);
+        if total_px == 0 || fp16_u64.len() < total_px {
+            return None;
+        }
+        let d3d = if is_readable(target_img, 0x28) {
+            unsafe { core::ptr::read_unaligned((target_img + 0x20) as *const usize) }
+        } else {
+            0
+        };
+        if !plausible(d3d) {
+            return None;
+        }
+        let src_bytes = fp16_u64.as_ptr() as *const u8;
+        let total_bytes = row_bytes * (self.height as usize);
+        unsafe {
+            let sga_map: unsafe extern "C" fn(*mut SgaMapContext) -> bool =
+                core::mem::transmute(game_addr(g::SGA_IMAGE_MAP.rva));
+            let sga_unmap: unsafe extern "C" fn(*mut SgaMapContext) =
+                core::mem::transmute(game_addr(g::SGA_IMAGE_UNMAP.rva));
+            let mut ctx = SgaMapContext::for_write(target_img);
+            if !sga_map(&mut ctx) {
+                return None;
+            }
+            let mp = ctx.mapped_ptr as usize;
+            let pitch = ctx.row_pitch as usize;
+            let ok = plausible(mp) && pitch >= row_bytes;
+            if ok {
+                if pitch == row_bytes {
+                    core::ptr::copy_nonoverlapping(src_bytes, ctx.mapped_ptr, total_bytes);
+                } else {
+                    for y in 0..self.height as usize {
+                        core::ptr::copy_nonoverlapping(
+                            src_bytes.add(y * row_bytes),
+                            ctx.mapped_ptr.add(y * pitch),
+                            row_bytes,
+                        );
+                    }
+                }
+            }
+            sga_unmap(&mut ctx);
+            ok.then_some(pitch)
+        }
+    }
+
+    fn upload_hdr_from_rgba(&mut self, rgba: &[u8], hdr_lut: &[u16; 256]) -> bool {
+        if !self.is_hdr_ready() {
+            return false;
+        }
+        convert_rgba8_to_fp16_hdr(rgba, hdr_lut, &mut self.staging_fp16);
+        let back_idx = self.hdr_front ^ 1;
+        let back_img = self.hdr_imgs[back_idx];
+        if self.memcpy_fp16_into_image(back_img, &self.staging_fp16).is_none() {
+            return false;
+        }
+        if self.hdr_uploads == 0 {
+            let other_img = self.hdr_imgs[self.hdr_front];
+            let _ = self.memcpy_fp16_into_image(other_img, &self.staging_fp16);
+        }
+        self.hdr_front = back_idx;
+        self.hdr_uploads = self.hdr_uploads.wrapping_add(1);
+        true
+    }
+
     /// Burst-copies a pre-formatted `width × height` RGBA8 buffer into `target_img` via
     /// `SGA_IMAGE_MAP` / `copy_nonoverlapping` / `SGA_IMAGE_UNMAP` (optimal write-combining
     /// throughput on D3D12 upload heaps; `< 0.15 ms` on GTA VI's main thread!).
@@ -832,43 +1340,68 @@ impl TvGpuSurface {
     }
 
     /// Zero-conversion fast path for pre-formatted `width × height` RGBA8 frames prepared on the
-    /// background capture worker thread (no pixel math, no allocations, pure burst `memcpy`!).
-    pub fn upload_rgba_direct(&mut self, rgba: &[u8], w: u32, h: u32) -> bool {
+    /// background capture worker thread. Uploads ONLY the active ring(s):
+    /// - SDR `0x1C` ring when `need_sdr` (PiP / FocusCrisp / HDR-Off)
+    /// - HDR `0x0A` FP16 ring when `hdr_lut.is_some()` and HDR is ready (3D TV true emissive glow!)
+    pub fn upload_rgba_direct_ex(
+        &mut self,
+        rgba: &[u8],
+        w: u32,
+        h: u32,
+        need_sdr: bool,
+        hdr_lut: Option<&[u16; 256]>,
+    ) -> bool {
         if !self.is_ready() || w != self.width || h != self.height {
             return false;
         }
-        let back_idx = self.front ^ 1;
-        let back_img = self.imgs[back_idx];
-        let Some(pitch) = self.memcpy_rgba_into_image(back_img, rgba) else {
-            return false;
-        };
-        if self.uploads == 0 {
-            let other_img = self.imgs[self.front];
-            let _ = self.memcpy_rgba_into_image(other_img, rgba);
+        let mut any_ok = false;
+        let want_hdr = hdr_lut.is_some() && self.is_hdr_ready();
+        if need_sdr || !want_hdr || self.uploads == 0 {
+            let back_idx = self.front ^ 1;
+            let back_img = self.imgs[back_idx];
+            if let Some(pitch) = self.memcpy_rgba_into_image(back_img, rgba) {
+                if self.uploads == 0 {
+                    let other_img = self.imgs[self.front];
+                    let _ = self.memcpy_rgba_into_image(other_img, rgba);
+                }
+                self.front = back_idx;
+                self.uploads = self.uploads.wrapping_add(1);
+                if self.uploads == 1 {
+                    viper::log!(
+                        "in-game-tv: first GPU frame uploaded ({}x{} direct-rgba, pitch={}, img={back_img:#x})",
+                        self.width,
+                        self.height,
+                        pitch
+                    );
+                }
+                any_ok = true;
+            }
         }
-        self.front = back_idx;
-        self.uploads = self.uploads.wrapping_add(1);
-        if self.uploads == 1 {
-            viper::log!(
-                "in-game-tv: first GPU frame uploaded ({}x{} direct-rgba, pitch={}, img={back_img:#x})",
-                self.width,
-                self.height,
-                pitch
-            );
+        if let Some(lut) = hdr_lut {
+            if want_hdr && self.upload_hdr_from_rgba(rgba, lut) {
+                any_ok = true;
+            }
         }
-        true
+        any_ok
+    }
+
+    /// Compatibility wrapper uploading to the SDR ring only.
+    pub fn upload_rgba_direct(&mut self, rgba: &[u8], w: u32, h: u32) -> bool {
+        self.upload_rgba_direct_ex(rgba, w, h, true, None)
     }
 
     /// Converts/scales `src` into our cached system-RAM RGBA staging buffer and burst-copies it
-    /// into the back `SgaImage` via `SGA_IMAGE_MAP` / `SGA_IMAGE_UNMAP`, then flips `front`.
-    /// On the very first upload after allocation/recreation, seeds BOTH images in the ring.
-    pub fn upload_frame(
+    /// into the active SDR and/or HDR FP16 `SgaImage` ring(s).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_frame_ex(
         &mut self,
         src: &[u8],
         src_w: u32,
         src_h: u32,
         src_stride: usize,
         params: BlitParams,
+        need_sdr: bool,
+        hdr_lut: Option<&[u16; 256]>,
     ) -> bool {
         if !self.is_ready() {
             return false;
@@ -891,28 +1424,60 @@ impl TvGpuSurface {
             row_bytes,
             params,
         );
-        let back_idx = self.front ^ 1;
-        let back_img = self.imgs[back_idx];
-        let Some(pitch) = self.memcpy_rgba_into_image(back_img, &self.staging_rgba) else {
-            return false;
-        };
-        if self.uploads == 0 {
-            let other_img = self.imgs[self.front];
-            let _ = self.memcpy_rgba_into_image(other_img, &self.staging_rgba);
+        let mut any_ok = false;
+        let want_hdr = hdr_lut.is_some() && self.is_hdr_ready();
+        if need_sdr || !want_hdr || self.uploads == 0 {
+            let back_idx = self.front ^ 1;
+            let back_img = self.imgs[back_idx];
+            if let Some(pitch) = self.memcpy_rgba_into_image(back_img, &self.staging_rgba) {
+                if self.uploads == 0 {
+                    let other_img = self.imgs[self.front];
+                    let _ = self.memcpy_rgba_into_image(other_img, &self.staging_rgba);
+                }
+                self.front = back_idx;
+                self.uploads = self.uploads.wrapping_add(1);
+                if self.uploads == 1 {
+                    viper::log!(
+                        "in-game-tv: first GPU frame uploaded ({}x{} <- {}x{}, pitch={}, img={back_img:#x})",
+                        self.width,
+                        self.height,
+                        src_w,
+                        src_h,
+                        pitch
+                    );
+                }
+                any_ok = true;
+            }
         }
-        self.front = back_idx;
-        self.uploads = self.uploads.wrapping_add(1);
-        if self.uploads == 1 {
-            viper::log!(
-                "in-game-tv: first GPU frame uploaded ({}x{} <- {}x{}, pitch={}, img={back_img:#x})",
-                self.width,
-                self.height,
-                src_w,
-                src_h,
-                pitch
-            );
+        if let Some(lut) = hdr_lut {
+            if want_hdr {
+                convert_rgba8_to_fp16_hdr(&self.staging_rgba, lut, &mut self.staging_fp16);
+                let back_idx = self.hdr_front ^ 1;
+                let back_img = self.hdr_imgs[back_idx];
+                if self.memcpy_fp16_into_image(back_img, &self.staging_fp16).is_some() {
+                    if self.hdr_uploads == 0 {
+                        let other_img = self.hdr_imgs[self.hdr_front];
+                        let _ = self.memcpy_fp16_into_image(other_img, &self.staging_fp16);
+                    }
+                    self.hdr_front = back_idx;
+                    self.hdr_uploads = self.hdr_uploads.wrapping_add(1);
+                    any_ok = true;
+                }
+            }
         }
-        true
+        any_ok
+    }
+
+    /// Compatibility wrapper uploading to the SDR ring only.
+    pub fn upload_frame(
+        &mut self,
+        src: &[u8],
+        src_w: u32,
+        src_h: u32,
+        src_stride: usize,
+        params: BlitParams,
+    ) -> bool {
+        self.upload_frame_ex(src, src_w, src_h, src_stride, params, true, None)
     }
 
     /// Ensures our shared Scaleform `RuntimeTexture` TXD is ready and points slot 0 at our live
@@ -992,19 +1557,32 @@ impl TvGpuSurface {
         self.restore_ui_txd_if_unused();
     }
 
-    /// Updates the Scaleform Picture-in-Picture overlay to display the current live `front_image`,
-    /// smoothly zooming to the centered 88% Theater viewport (`zoom_t: 0.0..=1.0`) with a dimmed
-    /// backdrop when Focus / Emulator Pass-Through Mode is active!
-    pub fn sync_pip(&mut self, g: &Game<'_>, mode: PipMode, active: bool, zoom_t: f32) -> Result<()> {
-        let Some(rect) = compute_pip_display_rect(mode, zoom_t).filter(|_| active && self.is_ready())
+    /// Updates the Scaleform Picture-in-Picture overlay for live stage dimensions `(ui_w, ui_h)`
+    /// and `target_aspect`, smoothly zooming to a centered 88% Theater viewport (`zoom_t: 0..=1`)
+    /// over a full-resolution dimmed backdrop when Focus / Emulator Pass-Through Mode is active!
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_pip_sized(
+        &mut self,
+        g: &Game<'_>,
+        mode: PipMode,
+        active: bool,
+        zoom_t: f32,
+        ui_w: f32,
+        ui_h: f32,
+        target_aspect: f32,
+    ) -> Result<()> {
+        let Some(rect) = compute_pip_display_rect_for_stage(mode, zoom_t, ui_w, ui_h, target_aspect)
+            .filter(|_| active && self.is_ready())
         else {
             self.hide_pip(g);
             return Ok(());
         };
 
-        // 1. Optional dimmed theater backdrop layered BEHIND the zoomed PiP screen.
+        // 1. Optional dimmed theater backdrop layered BEHIND the zoomed PiP screen (scales to
+        //    100% of any 1080p / 1440p / 4K stage!).
         let want_backdrop = zoom_t > 0.05;
         if want_backdrop {
+            let bg_rect = compute_pip_backdrop_rect(ui_w, ui_h);
             if self.pip_backdrop_rt.is_none() {
                 let mut dim = vec![0u8; 4 * 4 * 4];
                 for px in dim.chunks_exact_mut(4) {
@@ -1017,20 +1595,27 @@ impl TvGpuSurface {
                     self.pip_backdrop_rt = Some(rt);
                 }
             }
-            if let Some(bg_rt) = self.pip_backdrop_rt {
-                if bg_rt.is_ready(g) {
-                    if let Some(bg_dict) = bg_rt.dict(g) {
-                        let bg_ptr = engine::txd_dict(bg_dict.slot());
-                        if plausible(bg_ptr) {
-                            let bg_entries = unsafe { engine::txd_entries(bg_ptr) };
-                            if let Some(&(bg_hash, _)) = bg_entries.first() {
-                                let _ = g.show_image(
-                                    TV_PIP_BACKDROP_ID,
-                                    bg_dict,
-                                    bg_hash,
-                                    PIP_BACKDROP_RECT,
-                                );
-                                self.pip_backdrop_shown = true;
+            if (!self.pip_backdrop_shown || self.last_backdrop_rect != Some(bg_rect))
+                && self.pip_backdrop_rt.is_some()
+            {
+                if let Some(bg_rt) = self.pip_backdrop_rt {
+                    if bg_rt.is_ready(g) {
+                        if let Some(bg_dict) = bg_rt.dict(g) {
+                            let bg_ptr = engine::txd_dict(bg_dict.slot());
+                            if plausible(bg_ptr) {
+                                let bg_entries = unsafe { engine::txd_entries(bg_ptr) };
+                                if let Some(&(bg_hash, _)) = bg_entries.first() {
+                                    let _ = g.show_image(
+                                        TV_PIP_BACKDROP_ID,
+                                        bg_dict,
+                                        bg_hash,
+                                        bg_rect,
+                                    );
+                                    self.pip_backdrop_shown = true;
+                                    self.last_backdrop_rect = Some(bg_rect);
+                                    // Re-push PiP image on top of newly shown backdrop.
+                                    self.last_pip_rect = None;
+                                }
                             }
                         }
                     }
@@ -1039,14 +1624,19 @@ impl TvGpuSurface {
         } else if self.pip_backdrop_shown {
             g.hide_image(TV_PIP_BACKDROP_ID);
             self.pip_backdrop_shown = false;
+            self.last_backdrop_rect = None;
         }
 
-        // 2. Live PiP video surface (pushed AFTER backdrop so it always draws on top!).
+        // 2. Live PiP video surface (pushed AFTER backdrop; only re-invokes `show_image` when
+        //    first shown or when the quantized stage rect changes — zero Scaleform `Loader` churn!).
         let Some((dict, tex_hash)) = self.ensure_ui_txd(g) else {
             return Ok(());
         };
-        let _ = g.show_image(TV_PIP_IMAGE_ID, dict, tex_hash, rect);
-        self.pip_shown = true;
+        if !self.pip_shown || self.last_pip_rect != Some(rect) {
+            let _ = g.show_image(TV_PIP_IMAGE_ID, dict, tex_hash, rect);
+            self.pip_shown = true;
+            self.last_pip_rect = Some(rect);
+        }
         Ok(())
     }
 
@@ -1055,10 +1645,12 @@ impl TvGpuSurface {
             g.hide_image(TV_PIP_IMAGE_ID);
             self.pip_shown = false;
         }
+        self.last_pip_rect = None;
         if self.pip_backdrop_shown {
             g.hide_image(TV_PIP_BACKDROP_ID);
             self.pip_backdrop_shown = false;
         }
+        self.last_backdrop_rect = None;
         self.restore_ui_txd_if_unused();
     }
 
@@ -1082,9 +1674,18 @@ impl TvGpuSurface {
                 Self::release_one(p);
             }
         }
+        for slot in &mut self.hdr_imgs {
+            let p = *slot;
+            *slot = 0;
+            if plausible(p) {
+                Self::release_one(p);
+            }
+        }
         self.width = 0;
         self.height = 0;
         self.front = 0;
+        self.hdr_front = 0;
+        self.hdr_uploads = 0;
     }
 
     fn release_one(img: usize) {

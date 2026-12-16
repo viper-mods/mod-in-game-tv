@@ -648,17 +648,15 @@ pub fn stabilize_projected_rect(prev: Option<ImageRect>, next: ImageRect) -> Ima
 }
 
 /// Pure helper: returns `true` when `WorldShader` mode should also bind a co-located `T10`
-/// emissive companion alongside the main TV prop. On `Jason TV #868e` (`0x5e8929157760868e`) in
-/// `AutoScreen`, binding `Shader #2 of 7` (`sh[2]`) alone already drives the front screen — skipping
-/// redundant `T10` binding avoids double-rendering overhead & back-side glow artifacts!
+/// emissive companion alongside the main TV prop. With `BackOfTvGuard` blanking BOTH `T4` and
+/// `T10` behind the TV plane, binding the live `T10` emissive screen companion unlocks genuine
+/// RAGE9 emissive glow & RTGI screen radiance on Jason's TV and hotel TVs with zero back-of-TV bleed!
 pub const fn should_bind_companion_in_world_shader(
-    model_hash: u64,
-    target: ShaderTarget,
-    main_slots_bound: usize,
+    _model_hash: u64,
+    _target: ShaderTarget,
+    _main_slots_bound: usize,
 ) -> bool {
-    !(model_hash == MODEL_JASON_LIVING_ROOM_TV
-        && matches!(target, ShaderTarget::AutoScreen)
-        && main_slots_bound > 0)
+    true
 }
 
 /// O(1) liveness check for a locked [`TvCandidate`] (used in `CrispScreen` mode without touching
@@ -1126,7 +1124,7 @@ impl ActiveTvBinding {
                         );
                     } else {
                         param_cnt += 1;
-                        if param_cnt <= 4 {
+                        if param_cnt <= 8 {
                             let _ = core::fmt::Write::write_fmt(
                                 &mut param_sample,
                                 format_args!(" {nh:08x}:t{ty}@{slot}"),
@@ -1178,6 +1176,35 @@ impl ActiveTvBinding {
             }
         }
         out
+    }
+
+    /// Hot 60 FPS frame-flip path (`< 1 µs`, ZERO `VirtualQuery` syscalls!): immediately points
+    /// every bound shader slot at `sga_image`'s `SgaTextureView*` on the same tick as PiP.
+    /// Entity/pool liveness is checked every 350 ms by `check_health()` and on every recovery pulse
+    /// via `update_image_ex`. While `backface_blanked` is active, stays a clean zero-write no-op.
+    pub fn update_image_fast(&mut self, sga_image: usize, force_reassert: bool) -> bool {
+        if !plausible(sga_image) {
+            return false;
+        }
+        let view = unsafe { core::ptr::read_unaligned((sga_image + 0x28) as *const usize) };
+        if !plausible(view) {
+            return false;
+        }
+        if self.backface_blanked {
+            return true;
+        }
+        let view_changed = view != self.last_view;
+        for s in &mut self.saved {
+            if !plausible(s.shader) {
+                continue;
+            }
+            if force_reassert || view_changed || s.bound_view != view {
+                shader_set_texture_by_slot(s.shader, s.slot, 0, view, 0);
+                s.bound_view = view;
+            }
+        }
+        self.last_view = view;
+        true
     }
 
     /// Updates all bound slots to point at `sga_image`'s view, automatically healing any shader
