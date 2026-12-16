@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.1.5
+
+- **Fixed: TV screen staying dark/invisible on first load until toggling TV power on and off again.**
+  - `bind_candidate` now immediately seeds BOTH `SgaImage` double-buffer slots via `SGA_IMAGE_MAP` / `SGA_IMAGE_UNMAP` before binding so the TV shader never points at an unmapped black SRV on startup.
+  - Added automatic post-bind verification (`+450 ms`, `+1400 ms`) and live shader-slot integrity checking (`ActiveTvBinding::check_health`), automatically restoring overwritten shader slots (from GTA VI's streaming/TV script) and automatically upgrading the binding as soon as a late-streaming or respawned `T10` emissive screen companion appears.
+- **Fixed: Alt-Tab immediately killing the TV screen until manually power-cycling the TV.**
+  - Added non-blocking foreground focus-transition tracking (`GetForegroundWindow` via PEB, zero static imports) with staggered auto-recovery pulses (`+0 ms`, `+350 ms`, `+1000 ms`) on Alt-Tab back: rebuilds GDI capture surfaces, force-reuploads the latest/held frame through `SGA_IMAGE_MAP`/`UNMAP` (recreating `SgaImage` automatically if mapping fails), and force-reasserts every TV + `T10` shader slot.
+  - Added `BlackFrameFilter` (`8×8` pixel check) in `WindowCapturer` so transient all-black DWM / `PrintWindow` frames during Alt-Tab hold the last good RetroArch/emulator frame instead of blanking the TV, stopped `BitBlt` fallback from capturing black occluded background windows, pruned dead HWNDs instead of looping on them when an emulator recreates its window, and auto-reattached by preferred app name (`RetroArch`, `PCSX2`, etc.).
+- **Added RetroArch background-input tip** (`pause_nonactive = "false"`, `input_joypad_background = "true"`) in the VIper Launcher settings UI (`viper_in_game_tv.ui.html`).
+
 ## v0.1.4
 
 - **Fixed: Focus Camera zooming onto the back of TVs or clipping outside hotel windows.**

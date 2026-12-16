@@ -339,6 +339,122 @@ pub fn pick_best_window<'a>(entries: &'a [WindowEntry], filter: &str) -> Option<
     }
 }
 
+/// Extracts the leading application prefix from a window title (e.g. `"RetroArch"` from
+/// `"RetroArch PCSX-ReARMed - Gran Turismo"` or `"PCSX2"` from `"PCSX2 v2.2 - VCS"`).
+fn title_app_prefix(title: &str) -> &str {
+    let t = title.trim();
+    let base = t.split(" - ").next().unwrap_or(t).trim();
+    base.split_whitespace().next().unwrap_or(base)
+}
+
+/// Re-attaches to the user's preferred window after an Alt-Tab / HWND recreation (matching exact
+/// title first, then app-prefix such as `"RetroArch"`, before falling back to [`pick_best_window`]).
+pub fn match_preferred_window<'a>(
+    entries: &'a [WindowEntry],
+    preferred_title: &str,
+    filter: &str,
+) -> Option<&'a WindowEntry> {
+    let pref = preferred_title.trim().to_ascii_lowercase();
+    if !pref.is_empty() {
+        if let Some(exact) = entries
+            .iter()
+            .find(|e| e.title.trim().to_ascii_lowercase() == pref)
+        {
+            return Some(exact);
+        }
+        let app = title_app_prefix(&pref);
+        if app.len() >= 3 {
+            if let Some(by_app) = entries.iter().find(|e| {
+                let tl = e.title.to_ascii_lowercase();
+                let cl = e.class_name.to_ascii_lowercase();
+                tl.contains(app) || cl.contains(app)
+            }) {
+                return Some(by_app);
+            }
+        }
+    }
+    pick_best_window(entries, filter)
+}
+
+/// Samples an 8×8 interior grid across a tightly packed BGRA8 frame (`width * height * 4` bytes)
+/// and returns `true` when every sampled pixel is effectively pitch-black (`R,G,B <= 4`).
+///
+/// Used to reject transient DWM / `PrintWindow` black frames produced when Alt-Tabbing between
+/// GTA VI and GPU-accelerated emulators (RetroArch, PCSX2, Dolphin, PPSSPP).
+pub fn is_frame_all_black(bgra: &[u8], width: u32, height: u32) -> bool {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || bgra.len() < w.saturating_mul(h).saturating_mul(4) {
+        return true;
+    }
+    let cols = w.min(8);
+    let rows = h.min(8);
+    for ry in 0..rows {
+        let y = (ry * h) / rows + (h / (rows * 2)).min(h.saturating_sub(1) - (ry * h) / rows);
+        let row_off = y * w * 4;
+        for rx in 0..cols {
+            let x = (rx * w) / cols + (w / (cols * 2)).min(w.saturating_sub(1) - (rx * w) / cols);
+            let off = row_off + x * 4;
+            if bgra[off] > 4 || bgra[off + 1] > 4 || bgra[off + 2] > 4 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Decision returned by [`BlackFrameFilter`] for each captured frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlackFrameDecision {
+    /// Publish this frame normally to the TV.
+    Publish,
+    /// Transient all-black frame (e.g. during Alt-Tab): hold the last good frame on screen.
+    HoldLastGood,
+    /// Repeated all-black frames: hold the last good frame AND recreate GDI capture surfaces.
+    ResetSurfaceAndHold,
+}
+
+/// Holds the last good captured frame across brief Alt-Tab / swapchain black-frame glitches
+/// (~1.5 s grace at 30 FPS) while still allowing genuine prolonged black screens through.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BlackFrameFilter {
+    had_non_black: bool,
+    consecutive_black: u32,
+}
+
+impl BlackFrameFilter {
+    pub const RESET_SURFACE_AT: u32 = 6;
+    pub const HOLD_LIMIT: u32 = 45;
+
+    pub fn reset_for_new_target(&mut self) {
+        self.had_non_black = false;
+        self.consecutive_black = 0;
+    }
+
+    pub fn had_non_black(&self) -> bool {
+        self.had_non_black
+    }
+
+    pub fn evaluate(&mut self, is_black: bool) -> BlackFrameDecision {
+        if !is_black {
+            self.had_non_black = true;
+            self.consecutive_black = 0;
+            return BlackFrameDecision::Publish;
+        }
+        if !self.had_non_black {
+            return BlackFrameDecision::Publish;
+        }
+        self.consecutive_black = self.consecutive_black.saturating_add(1);
+        if self.consecutive_black == Self::RESET_SURFACE_AT {
+            BlackFrameDecision::ResetSurfaceAndHold
+        } else if self.consecutive_black < Self::HOLD_LIMIT {
+            BlackFrameDecision::HoldLastGood
+        } else {
+            BlackFrameDecision::Publish
+        }
+    }
+}
+
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 mod win_impl {
     use super::*;
@@ -367,7 +483,7 @@ mod win_impl {
     const DWMWA_CLOAKED: u32 = 14;
     const WM_NULL: u32 = 0x0000;
     const SMTO_ABORTIFHUNG: u32 = 0x0002;
-    const RESPONSIVE_TIMEOUT_MS: u32 = 50;
+    const RESPONSIVE_TIMEOUT_MS: u32 = 80;
     const STOP_WAIT_MS: u32 = 200;
 
     #[repr(C)]
@@ -425,6 +541,7 @@ mod win_impl {
         get_class_name_w: unsafe extern "system" fn(Hwnd, *mut u16, i32) -> i32,
         get_client_rect: unsafe extern "system" fn(Hwnd, *mut Rect) -> i32,
         get_window_thread_process_id: unsafe extern "system" fn(Hwnd, *mut u32) -> u32,
+        get_foreground_window: Option<unsafe extern "system" fn() -> Hwnd>,
         send_message_timeout_w: Option<
             unsafe extern "system" fn(Hwnd, u32, usize, isize, u32, u32, *mut usize) -> usize,
         >,
@@ -500,6 +617,7 @@ mod win_impl {
                 get_class_name_w: resolve_fn(u32_mod, "GetClassNameW")?,
                 get_client_rect: resolve_fn(u32_mod, "GetClientRect")?,
                 get_window_thread_process_id: resolve_fn(u32_mod, "GetWindowThreadProcessId")?,
+                get_foreground_window: resolve_fn(u32_mod, "GetForegroundWindow"),
                 send_message_timeout_w: resolve_fn(u32_mod, "SendMessageTimeoutW"),
                 print_window: resolve_fn(u32_mod, "PrintWindow")?,
                 get_dc: resolve_fn(u32_mod, "GetDC")?,
@@ -622,11 +740,39 @@ mod win_impl {
         ) != 0
     }
 
+    /// Returns `true` when the current foreground window belongs to the GTA VI process (fast,
+    /// non-blocking, zero static imports). Used to detect Alt-Tab focus loss & regain.
+    pub fn is_game_foreground() -> bool {
+        unsafe {
+            let Some(u32_mod) = win32::find_module("user32.dll") else {
+                return true;
+            };
+            let Some(get_fg): Option<unsafe extern "system" fn() -> Hwnd> =
+                resolve_fn(u32_mod, "GetForegroundWindow")
+            else {
+                return true;
+            };
+            let Some(get_pid): Option<unsafe extern "system" fn(Hwnd, *mut u32) -> u32> =
+                resolve_fn(u32_mod, "GetWindowThreadProcessId")
+            else {
+                return true;
+            };
+            let fg = get_fg();
+            if fg.is_null() {
+                return false;
+            }
+            let mut pid = 0u32;
+            get_pid(fg, &mut pid);
+            pid != 0 && pid == win32::current_process_id()
+        }
+    }
+
     struct SharedState {
         apis: CaptureApis,
         stop: AtomicBool,
         paused: AtomicBool,
         scan_requested: AtomicBool,
+        reset_surfaces: AtomicBool,
         target_hwnd: AtomicUsize,
         target_w: AtomicU32,
         target_h: AtomicU32,
@@ -675,6 +821,7 @@ mod win_impl {
                 stop: AtomicBool::new(false),
                 paused: AtomicBool::new(true),
                 scan_requested: AtomicBool::new(false),
+                reset_surfaces: AtomicBool::new(false),
                 target_hwnd: AtomicUsize::new(0),
                 target_w: AtomicU32::new(960),
                 target_h: AtomicU32::new(540),
@@ -763,6 +910,14 @@ mod win_impl {
         pub fn set_paused(&mut self, paused: bool) {
             if let Some(s) = self.shared.as_ref() {
                 s.paused.store(paused, Ordering::Release);
+            }
+        }
+
+        /// Requests a clean GDI capture-surface rebuild on the background worker (used after
+        /// Alt-Tab focus transitions or capture stalls so stale DWM/GDI surfaces recover).
+        pub fn request_surface_reset(&mut self) {
+            if let Some(s) = self.shared.as_ref() {
+                s.reset_surfaces.store(true, Ordering::Release);
             }
         }
 
@@ -861,6 +1016,8 @@ mod win_impl {
         let mut src_bmp: Hbitmap = core::ptr::null_mut();
         let mut src_w = 0i32;
         let mut src_h = 0i32;
+        let mut last_hwnd: Hwnd = core::ptr::null_mut();
+        let mut black_filter = BlackFrameFilter::default();
 
         let mut seq = 0u64;
 
@@ -963,8 +1120,14 @@ mod win_impl {
                 continue;
             }
 
-            // Lazily create/recreate source capture surface matching the window client rect.
-            if src_dc.is_null() || src_w != cw || src_h != ch {
+            // Lazily create/recreate source capture surface when window size, HWND, or Alt-Tab changes.
+            let hwnd_changed = hwnd != last_hwnd;
+            let force_reset = s.reset_surfaces.swap(false, Ordering::AcqRel);
+            if hwnd_changed {
+                last_hwnd = hwnd;
+                black_filter.reset_for_new_target();
+            }
+            if src_dc.is_null() || src_w != cw || src_h != ch || hwnd_changed || force_reset {
                 if !src_bmp.is_null() {
                     (apis.delete_object)(src_bmp);
                     src_bmp = core::ptr::null_mut();
@@ -973,6 +1136,8 @@ mod win_impl {
                     (apis.delete_dc)(src_dc);
                     src_dc = core::ptr::null_mut();
                 }
+                src_w = 0;
+                src_h = 0;
                 let wnd_dc = (apis.get_dc)(hwnd);
                 if !wnd_dc.is_null() {
                     src_dc = (apis.create_compatible_dc)(wnd_dc);
@@ -988,63 +1153,107 @@ mod win_impl {
                 }
             }
 
-            let mut captured = false;
-            if !src_dc.is_null() && !src_bmp.is_null() {
-                // Probe responsiveness (50 ms timeout) BEFORE calling PrintWindow so hung/gadget
-                // windows can never block even this background thread!
-                let responsive = window_is_responsive(apis, hwnd);
-                if responsive && (apis.print_window)(hwnd, src_dc, PW_RENDERFULLCONTENT) != 0 {
-                    captured = true;
-                } else if responsive && (apis.print_window)(hwnd, src_dc, 0) != 0 {
-                    captured = true;
+            let blit_to_dst = |apis: &CaptureApis,
+                               src_dc: Hdc,
+                               cw: i32,
+                               ch: i32,
+                               dst_dc: Hdc,
+                               dst_w: u32,
+                               dst_h: u32| {
+                if cw as u32 == dst_w && ch as u32 == dst_h {
+                    (apis.bit_blt)(
+                        dst_dc,
+                        0,
+                        0,
+                        dst_w as i32,
+                        dst_h as i32,
+                        src_dc,
+                        0,
+                        0,
+                        SRCCOPY,
+                    );
                 } else {
+                    (apis.stretch_blt)(
+                        dst_dc,
+                        0,
+                        0,
+                        dst_w as i32,
+                        dst_h as i32,
+                        src_dc,
+                        0,
+                        0,
+                        cw,
+                        ch,
+                        SRCCOPY,
+                    );
+                }
+            };
+
+            if !src_dc.is_null() && !src_bmp.is_null() {
+                // Probe responsiveness (80 ms timeout) BEFORE calling PrintWindow so hung/gadget
+                // windows can never block even this background thread. If temporarily unresponsive
+                // (e.g. mid-Alt-Tab swapchain transition), hold the last good frame instead of
+                // BitBlting an occluded black window!
+                let responsive = window_is_responsive(apis, hwnd);
+                let is_target_fg = apis
+                    .get_foreground_window
+                    .is_some_and(|f| f() == hwnd);
+                let byte_len = (dst_w as usize) * (dst_h as usize) * 4;
+
+                let mut captured = false;
+                let mut frame_black = true;
+                if responsive && (apis.print_window)(hwnd, src_dc, PW_RENDERFULLCONTENT) != 0 {
+                    blit_to_dst(apis, src_dc, cw, ch, dst_dc, dst_w, dst_h);
+                    let slice = core::slice::from_raw_parts(dst_bits, byte_len);
+                    frame_black = is_frame_all_black(slice, dst_w, dst_h);
+                    captured = true;
+                }
+                if (!captured || (frame_black && black_filter.had_non_black()))
+                    && responsive
+                    && (apis.print_window)(hwnd, src_dc, 0) != 0
+                {
+                    blit_to_dst(apis, src_dc, cw, ch, dst_dc, dst_w, dst_h);
+                    let slice = core::slice::from_raw_parts(dst_bits, byte_len);
+                    frame_black = is_frame_all_black(slice, dst_w, dst_h);
+                    captured = true;
+                }
+                if (!captured || (frame_black && black_filter.had_non_black())) && is_target_fg {
                     let wnd_dc = (apis.get_dc)(hwnd);
                     if !wnd_dc.is_null() {
-                        captured = (apis.bit_blt)(src_dc, 0, 0, cw, ch, wnd_dc, 0, 0, SRCCOPY) != 0;
+                        if (apis.bit_blt)(src_dc, 0, 0, cw, ch, wnd_dc, 0, 0, SRCCOPY) != 0 {
+                            blit_to_dst(apis, src_dc, cw, ch, dst_dc, dst_w, dst_h);
+                            let slice = core::slice::from_raw_parts(dst_bits, byte_len);
+                            frame_black = is_frame_all_black(slice, dst_w, dst_h);
+                            captured = true;
+                        }
                         (apis.release_dc)(hwnd, wnd_dc);
                     }
                 }
 
                 if captured {
-                    if cw as u32 == dst_w && ch as u32 == dst_h {
-                        (apis.bit_blt)(
-                            dst_dc,
-                            0,
-                            0,
-                            dst_w as i32,
-                            dst_h as i32,
-                            src_dc,
-                            0,
-                            0,
-                            SRCCOPY,
-                        );
-                    } else {
-                        (apis.stretch_blt)(
-                            dst_dc,
-                            0,
-                            0,
-                            dst_w as i32,
-                            dst_h as i32,
-                            src_dc,
-                            0,
-                            0,
-                            cw,
-                            ch,
-                            SRCCOPY,
-                        );
-                    }
-                    let byte_len = (dst_w as usize) * (dst_h as usize) * 4;
-                    seq = seq.wrapping_add(1).max(1);
-                    s.frames.publish_with(|slot| {
-                        if slot.bgra.len() != byte_len {
-                            slot.bgra = vec![0u8; byte_len];
+                    match black_filter.evaluate(frame_black) {
+                        BlackFrameDecision::Publish => {
+                            seq = seq.wrapping_add(1).max(1);
+                            s.frames.publish_with(|slot| {
+                                if slot.bgra.len() != byte_len {
+                                    slot.bgra = vec![0u8; byte_len];
+                                }
+                                core::ptr::copy_nonoverlapping(
+                                    dst_bits,
+                                    slot.bgra.as_mut_ptr(),
+                                    byte_len,
+                                );
+                                slot.width = dst_w;
+                                slot.height = dst_h;
+                                slot.seq = seq;
+                            });
+                            s.seq.store(seq, Ordering::Release);
                         }
-                        core::ptr::copy_nonoverlapping(dst_bits, slot.bgra.as_mut_ptr(), byte_len);
-                        slot.width = dst_w;
-                        slot.height = dst_h;
-                        slot.seq = seq;
-                    });
-                    s.seq.store(seq, Ordering::Release);
+                        BlackFrameDecision::HoldLastGood => {}
+                        BlackFrameDecision::ResetSurfaceAndHold => {
+                            s.reset_surfaces.store(true, Ordering::Release);
+                        }
+                    }
                 }
             }
 
@@ -1099,6 +1308,7 @@ mod win_impl {
         }
 
         pub fn set_paused(&mut self, _paused: bool) {}
+        pub fn request_surface_reset(&mut self) {}
         pub fn update_params(&mut self, _w: u32, _h: u32, _fps: u32) {}
         pub fn stop(&mut self) {
             self.active_title.clear();
@@ -1119,9 +1329,12 @@ mod win_impl {
             false
         }
     }
+    pub fn is_game_foreground() -> bool {
+        true
+    }
 }
 
-pub use win_impl::WindowCapturer;
+pub use win_impl::{is_game_foreground, WindowCapturer};
 
 /// Computes scaled capture dimensions preserving aspect ratio within `(max_w, max_h)`.
 pub fn fit_capture_dims(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {

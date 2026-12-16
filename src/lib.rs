@@ -40,9 +40,9 @@ use channels::BroadcastChannel;
 use gpu_tex::{AspectMode, BlitParams, PipMode, Resolution, TvGpuSurface};
 use media::{MediaKind, MediaLibrary};
 use tv_target::{
-    compute_focus_camera_with_clearance, desired_focus_distance, scan_nearby_tvs, ActiveTvBinding,
-    FocusClearance, SafehouseSpot, ShaderTarget, TvCandidate, FOCUS_WALL_MARGIN_M, POOL_BUILDING,
-    SAFEHOUSE_SPOTS,
+    compute_focus_camera_with_clearance, desired_focus_distance, scan_nearby_tvs,
+    should_upgrade_or_rebind_tv, ActiveTvBinding, BindingHealth, FocusClearance, SafehouseSpot,
+    ShaderTarget, TvCandidate, FOCUS_WALL_MARGIN_M, POOL_BUILDING, SAFEHOUSE_SPOTS,
 };
 use vsrf::{VsrfConsumer, VsrfFrame};
 
@@ -157,6 +157,133 @@ pub fn is_valid_world_pos(pos: Vec3) -> bool {
 /// `IN_WORLD_SETTLE_MS`.
 pub fn in_world_ready(first_seen_ms: Option<u64>, now_ms: u64) -> bool {
     first_seen_ms.is_some_and(|t0| now_ms.saturating_sub(t0) >= IN_WORLD_SETTLE_MS)
+}
+
+/// Foreground window transition for GTA VI (used to recover immediately from Alt-Tab!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusTransition {
+    None,
+    LostFocus,
+    RegainedFocus,
+}
+
+/// Tracks GTA VI foreground focus transitions (Alt-Tab) and schedules staggered GPU/shader/capture
+/// recovery pulses (at `+0 ms`, `+350 ms`, `+1000 ms` on Alt-Tab back, plus `+450 ms`, `+1400 ms`
+/// after initial TV bind) so neither first load nor Alt-Tab ever leaves the screen blank!
+#[derive(Clone, Copy, Debug)]
+pub struct ScreenRecoveryScheduler {
+    was_foreground: bool,
+    pulses: [u64; 4],
+    count: usize,
+}
+
+impl Default for ScreenRecoveryScheduler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScreenRecoveryScheduler {
+    pub const fn new() -> Self {
+        Self {
+            was_foreground: true,
+            pulses: [0; 4],
+            count: 0,
+        }
+    }
+
+    pub fn is_foreground(&self) -> bool {
+        self.was_foreground
+    }
+
+    pub fn on_foreground(&mut self, is_fg: bool, now_ms: u64) -> FocusTransition {
+        if self.was_foreground && !is_fg {
+            self.was_foreground = false;
+            FocusTransition::LostFocus
+        } else if !self.was_foreground && is_fg {
+            self.was_foreground = true;
+            self.schedule_pulse(now_ms);
+            self.schedule_pulse(now_ms.saturating_add(350));
+            self.schedule_pulse(now_ms.saturating_add(1000));
+            FocusTransition::RegainedFocus
+        } else {
+            FocusTransition::None
+        }
+    }
+
+    /// Schedules follow-up post-bind verification passes so late-streaming `T10` emissive screen
+    /// companions or GTA VI TV-script shader overwrites are healed automatically without manual
+    /// TV power-cycling.
+    pub fn schedule_post_bind_verify(&mut self, now_ms: u64) {
+        self.schedule_pulse(now_ms.saturating_add(450));
+        self.schedule_pulse(now_ms.saturating_add(1400));
+    }
+
+    fn schedule_pulse(&mut self, at_ms: u64) {
+        // Avoid duplicate near-identical pulses (within 100 ms).
+        for i in 0..self.count {
+            if self.pulses[i].abs_diff(at_ms) < 100 {
+                self.pulses[i] = self.pulses[i].min(at_ms);
+                return;
+            }
+        }
+        if self.count < self.pulses.len() {
+            self.pulses[self.count] = at_ms;
+            self.count += 1;
+        } else {
+            // Replace the furthest-out pulse if full.
+            let mut max_idx = 0;
+            for i in 1..self.count {
+                if self.pulses[i] > self.pulses[max_idx] {
+                    max_idx = i;
+                }
+            }
+            if at_ms < self.pulses[max_idx] {
+                self.pulses[max_idx] = at_ms;
+            }
+        }
+        // Keep sorted ascending (small fixed array <= 4).
+        for i in 1..self.count {
+            let mut j = i;
+            while j > 0 && self.pulses[j - 1] > self.pulses[j] {
+                self.pulses.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+    }
+
+    /// Pops and returns `true` when the next scheduled recovery/verification pulse is due.
+    pub fn poll_due(&mut self, now_ms: u64) -> bool {
+        if self.count == 0 || self.pulses[0] > now_ms {
+            return false;
+        }
+        for i in 1..self.count {
+            self.pulses[i - 1] = self.pulses[i];
+        }
+        self.count -= 1;
+        true
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.count
+    }
+}
+
+/// Pure hold-last-frame guard for Window/Emulator capture: never flashes the standby broadcast
+/// card during a brief Alt-Tab or HWND re-attach when we already hold a valid captured frame.
+pub fn should_show_capture_standby(
+    is_capturing: bool,
+    has_last_frame: bool,
+    disconnected_since_ms: Option<u64>,
+    now_ms: u64,
+) -> bool {
+    if is_capturing {
+        return false;
+    }
+    if !has_last_frame {
+        return true;
+    }
+    disconnected_since_ms.is_some_and(|t0| now_ms.saturating_sub(t0) >= 3000)
 }
 
 /// Active video source for the TV.
@@ -348,8 +475,14 @@ struct TvState {
     cand_cursor: usize,
     capturer: WindowCapturer,
     windows: Vec<WindowEntry>,
+    preferred_window_title: String,
     capture_frame: CapturedFrame,
     last_capture_seq: u64,
+    last_capture_rx_ms: u64,
+    last_capture_kick_ms: u64,
+    capture_disconnected_since_ms: Option<u64>,
+    consecutive_upload_failures: u8,
+    recovery: ScreenRecoveryScheduler,
     media: MediaLibrary,
     vsrf: VsrfConsumer,
     vsrf_frame: VsrfFrame,
@@ -385,8 +518,14 @@ impl TvState {
             cand_cursor: 0,
             capturer: WindowCapturer::new(),
             windows: Vec::new(),
+            preferred_window_title: String::new(),
             capture_frame: CapturedFrame::default(),
             last_capture_seq: 0,
+            last_capture_rx_ms: 0,
+            last_capture_kick_ms: 0,
+            capture_disconnected_since_ms: None,
+            consecutive_upload_failures: 0,
+            recovery: ScreenRecoveryScheduler::new(),
             media: MediaLibrary::new(),
             vsrf: VsrfConsumer::new(),
             vsrf_frame: VsrfFrame::default(),
@@ -470,6 +609,8 @@ impl TvState {
         self.cfg.save_to_settings(g);
         if on {
             self.picture_dirty = true;
+            self.last_frame_ms = 0;
+            self.consecutive_upload_failures = 0;
             // Only allocate GPU resources & scan if the player is actually spawned in-world.
             if Self::is_in_world(g) {
                 let now = sys::now_ms();
@@ -544,6 +685,22 @@ impl TvState {
         if !self.surface.ensure(self.cfg.resolution) {
             return false;
         }
+        // Seed both SgaImage ring buffers immediately if nothing has been uploaded yet so the TV
+        // never binds to an unmapped all-black GPU SRV on initial startup!
+        if self.surface.uploads() == 0 {
+            if !self.capture_frame.bgra.is_empty() && self.cfg.source == TvSource::Capture {
+                let stride = (self.capture_frame.width as usize) * 4;
+                let _ = self.surface.upload_frame(
+                    &self.capture_frame.bgra,
+                    self.capture_frame.width,
+                    self.capture_frame.height,
+                    stride,
+                    self.cfg.blit_params(true),
+                );
+            } else {
+                let _ = self.upload_channel_frame(g);
+            }
+        }
         let img = self.surface.front_image();
         if img == 0 {
             return false;
@@ -579,6 +736,8 @@ impl TvState {
             self.focus_flip_side = Self::saved_flip_side(g, b.candidate.model_hash);
             self.binding = Some(b);
             self.picture_dirty = true;
+            self.last_frame_ms = 0;
+            self.recovery.schedule_post_bind_verify(sys::now_ms());
             true
         } else {
             false
@@ -595,8 +754,8 @@ impl TvState {
         self.bind_candidate(g, best)
     }
 
-    /// Auto-locks only onto genuine TV-like panels (`score >= 60.0`), and upgrades an earlier
-    /// tentative lock when a confirmed TV (such as Jason's 55" TV) streams in.
+    /// Auto-locks only onto genuine TV-like panels (`score >= 60.0`), and automatically upgrades
+    /// when a confirmed TV or its `T10` emissive screen companion streams in / respawns.
     fn auto_lock_best_nearby(&mut self, g: &Game<'_>) -> bool {
         if self.refresh_candidates(g) == 0 {
             return false;
@@ -606,14 +765,31 @@ impl TvState {
             return false;
         }
         if let Some(cur) = self.binding.as_ref() {
-            if cur.candidate.entity_ptr == best.entity_ptr
-                && cur.candidate.shader_group == best.shader_group
-            {
-                return false;
-            }
-            let upgrade = (best.is_confirmed_tv() && !cur.candidate.is_confirmed_tv())
-                || (best.score > cur.candidate.score + 40.0);
-            if !upgrade {
+            let cur_comp = cur
+                .candidate
+                .companion
+                .as_ref()
+                .map(|c| (c.entity_ptr, c.shader_group));
+            let best_comp = best
+                .companion
+                .as_ref()
+                .map(|c| (c.entity_ptr, c.shader_group));
+            let health = cur.check_health();
+            let should_rebind = should_upgrade_or_rebind_tv(
+                cur.candidate.entity_ptr,
+                cur.candidate.shader_group,
+                cur.candidate.is_confirmed_tv(),
+                cur.candidate.score,
+                cur_comp,
+                cur.companion_slot_count(),
+                health,
+                best.entity_ptr,
+                best.shader_group,
+                best.is_confirmed_tv(),
+                best.score,
+                best_comp,
+            );
+            if !should_rebind {
                 return false;
             }
         }
@@ -672,14 +848,32 @@ impl TvState {
             self.windows = found;
         }
         if self.capturer.is_capturing() && self.capturer.target_alive() {
+            self.capture_disconnected_since_ms = None;
             return true;
         }
-        if let Some(best) = capture::pick_best_window(&self.windows, &self.cfg.window_filter).cloned()
+        // If our previously attached HWND died (e.g. RetroArch recreated its window on Alt-Tab or
+        // fullscreen toggle), prune that dead HWND immediately so we never re-attach to it in a
+        // loop, and request a fresh EnumWindows scan!
+        if !self.capturer.target_alive() {
+            let dead = self.capturer.target_hwnd();
+            if dead != 0 {
+                self.windows.retain(|w| w.hwnd != dead);
+            }
+        }
+        if let Some(best) = capture::match_preferred_window(
+            &self.windows,
+            &self.preferred_window_title,
+            &self.cfg.window_filter,
+        )
+        .cloned()
         {
             let (w, h) = self.cfg.resolution.dims();
             self.last_capture_seq = 0;
             let ok = self.capturer.start(best.hwnd, &best.title, w, h, self.cfg.fps);
             if ok {
+                self.capture_disconnected_since_ms = None;
+                self.picture_dirty = true;
+                self.last_frame_ms = 0;
                 viper::log!(
                     "in-game-tv: capturing window '{}' [{}]",
                     best.title,
@@ -688,7 +882,18 @@ impl TvState {
             }
             return ok;
         }
-        if now_ms.saturating_sub(self.last_window_scan_ms) >= 3500 {
+        if self.capture_disconnected_since_ms.is_none() {
+            self.capture_disconnected_since_ms = Some(now_ms);
+        }
+        // Re-scan quickly (600 ms) while disconnected/re-attaching after Alt-Tab.
+        let scan_interval = if !self.preferred_window_title.is_empty()
+            || !self.capture_frame.bgra.is_empty()
+        {
+            600
+        } else {
+            2500
+        };
+        if now_ms.saturating_sub(self.last_window_scan_ms) >= scan_interval {
             self.request_window_scan_async(now_ms);
         }
         false
@@ -698,6 +903,10 @@ impl TvState {
         let (w, h) = self.cfg.resolution.dims();
         self.last_capture_seq = 0;
         self.cfg.source = TvSource::Capture;
+        self.preferred_window_title = entry.title.clone();
+        self.capture_disconnected_since_ms = None;
+        self.picture_dirty = true;
+        self.last_frame_ms = 0;
         let ok = self
             .capturer
             .start(entry.hwnd, &entry.title, w, h, self.cfg.fps);
@@ -1020,31 +1229,113 @@ impl TvState {
             }
         }
 
-        // Validate existing TV binding at ~4 Hz (and inside `update_image` on every swap);
-        // auto-acquire or upgrade when a real TV streams in.
-        if let Some(b) = self.binding.as_ref() {
+        // Detect Alt-Tab focus loss / regain so TV shaders, SgaImage shadow state, and window
+        // capture auto-recover immediately without requiring a manual TV power cycle!
+        let focus_tr = self
+            .recovery
+            .on_foreground(capture::is_game_foreground(), now);
+        if focus_tr == FocusTransition::RegainedFocus {
+            viper::log!(
+                "in-game-tv: game regained focus (Alt-Tab back) — refreshing capture & TV shaders"
+            );
+            self.capturer.request_surface_reset();
+            if self.cfg.source == TvSource::Capture
+                && (!self.capturer.is_capturing() || !self.capturer.target_alive())
+            {
+                self.request_window_scan_async(now);
+            }
+        }
+
+        // Run any due staggered recovery / post-bind verification pulse.
+        let mut force_reassert_slots = false;
+        if self.recovery.poll_due(now) {
+            self.picture_dirty = true;
+            self.last_frame_ms = 0;
+            force_reassert_slots = true;
+            let front = self.surface.front_image();
+            let mut need_rebind = self.binding.is_none();
+            let mut missing_companion = false;
+            if let Some(b) = self.binding.as_mut() {
+                match b.check_health() {
+                    BindingHealth::NeedsRebind => {
+                        viper::log!(
+                            "in-game-tv: recovery detected stale TV binding (model={:#x}), re-binding",
+                            b.candidate.model_hash
+                        );
+                        self.binding = None;
+                        self.manual_lock = false;
+                        self.last_logged_model = 0;
+                        need_rebind = true;
+                    }
+                    BindingHealth::SlotsOverwritten | BindingHealth::Intact => {
+                        if front != 0 && !b.update_image_ex(front, true) {
+                            self.binding = None;
+                            self.manual_lock = false;
+                            self.last_logged_model = 0;
+                            need_rebind = true;
+                        } else if b.companion_slot_count() == 0 {
+                            missing_companion = true;
+                        }
+                    }
+                }
+            }
+            if (need_rebind || missing_companion) && self.cfg.auto_lock {
+                self.last_scan_ms = now;
+                let _ = self.auto_lock_best_nearby(g);
+            }
+        }
+
+        // Validate existing TV binding & live shader slot integrity at ~4 Hz (catches both TV
+        // stream-out AND GTA VI TV-script / Alt-Tab shader-slot overwrites automatically!).
+        if let Some(b) = self.binding.as_mut() {
             if now.saturating_sub(self.last_alive_check_ms) >= 250 {
                 self.last_alive_check_ms = now;
-                if !b.still_alive() {
-                    let mh = b.candidate.model_hash;
-                    viper::log!("in-game-tv: bound TV streamed out (model={:#x}), releasing", mh);
-                    self.binding = None;
-                    self.manual_lock = false;
-                    self.last_logged_model = 0;
+                match b.check_health() {
+                    BindingHealth::NeedsRebind => {
+                        let mh = b.candidate.model_hash;
+                        viper::log!(
+                            "in-game-tv: bound TV/companion streamed out or changed (model={:#x}), re-acquiring",
+                            mh
+                        );
+                        self.binding = None;
+                        self.manual_lock = false;
+                        self.last_logged_model = 0;
+                        self.last_scan_ms = 0;
+                    }
+                    BindingHealth::SlotsOverwritten => {
+                        let front = self.surface.front_image();
+                        if front != 0 && b.update_image_ex(front, true) {
+                            self.picture_dirty = true;
+                            force_reassert_slots = true;
+                            viper::log!(
+                                "in-game-tv: game overwrote TV shader slot (model={:#x}) — auto-restored live feed",
+                                b.candidate.model_hash
+                            );
+                        } else {
+                            self.binding = None;
+                            self.manual_lock = false;
+                            self.last_logged_model = 0;
+                            self.last_scan_ms = 0;
+                        }
+                    }
+                    BindingHealth::Intact => {}
                 }
             }
         }
         if self.cfg.auto_lock && !self.manual_lock {
             let need_scan = match self.binding.as_ref() {
-                None => now.saturating_sub(self.last_scan_ms) >= 3000,
+                None => now.saturating_sub(self.last_scan_ms) >= 1500,
                 Some(b) => {
                     let far = g
                         .player()
                         .ok()
                         .and_then(|p| p.position().ok())
                         .is_some_and(|p| p.distance(b.candidate.world_center) > 16.0);
-                    (!b.candidate.is_confirmed_tv() || far)
-                        && now.saturating_sub(self.last_scan_ms) >= 5000
+                    let wait_companion = b.companion_slot_count() == 0
+                        && now.saturating_sub(self.last_scan_ms) >= 2500;
+                    wait_companion
+                        || ((!b.candidate.is_confirmed_tv() || far)
+                            && now.saturating_sub(self.last_scan_ms) >= 5000)
                 }
             };
             if need_scan {
@@ -1067,6 +1358,7 @@ impl TvState {
             return;
         }
 
+        let mut attempted_upload = false;
         let mut uploaded = false;
         match self.cfg.source {
             TvSource::Capture => {
@@ -1078,8 +1370,21 @@ impl TvState {
                     .poll_frame(self.last_capture_seq, &mut self.capture_frame);
                 if got_new {
                     self.last_capture_seq = self.capture_frame.seq;
+                    self.last_capture_rx_ms = now;
+                    self.capture_disconnected_since_ms = None;
+                } else if self.capturer.is_capturing()
+                    && self.recovery.is_foreground()
+                    && self.last_capture_rx_ms != 0
+                    && now.saturating_sub(self.last_capture_rx_ms) >= 2000
+                    && now.saturating_sub(self.last_capture_kick_ms) >= 2500
+                {
+                    // Silent GDI/DWM capture stall after Alt-Tab: rebuild capture surfaces & rescan.
+                    self.last_capture_kick_ms = now;
+                    self.capturer.request_surface_reset();
+                    self.request_window_scan_async(now);
                 }
                 if (got_new || self.picture_dirty) && !self.capture_frame.bgra.is_empty() {
+                    attempted_upload = true;
                     let stride = (self.capture_frame.width as usize) * 4;
                     uploaded = self.surface.upload_frame(
                         &self.capture_frame.bgra,
@@ -1088,14 +1393,23 @@ impl TvState {
                         stride,
                         self.cfg.blit_params(true),
                     );
-                } else if !self.capturer.is_capturing() && now.saturating_sub(self.last_frame_ms) >= 66 {
-                    // Stand-by live broadcast card when no matching emulator/media/browser window is open yet.
+                } else if should_show_capture_standby(
+                    self.capturer.is_capturing(),
+                    !self.capture_frame.bgra.is_empty(),
+                    self.capture_disconnected_since_ms,
+                    now,
+                ) && now.saturating_sub(self.last_frame_ms) >= 66
+                {
+                    // Stand-by live broadcast card only when no window is open (never during a
+                    // brief Alt-Tab re-attach while we still hold the last good RetroArch frame!).
+                    attempted_upload = true;
                     uploaded = self.upload_channel_frame(g);
                 }
             }
             TvSource::Channel => {
                 // Smooth ~20 FPS for built-in procedural channels (low CPU, crisp animation).
                 if self.picture_dirty || now.saturating_sub(self.last_frame_ms) >= 50 {
+                    attempted_upload = true;
                     uploaded = self.upload_channel_frame(g);
                 }
             }
@@ -1104,6 +1418,7 @@ impl TvState {
                 self.media.tick_slideshow(self.cfg.slideshow_secs, now);
                 if self.media.dirty || self.picture_dirty {
                     if let Some(frame) = self.media.current_frame.as_ref() {
+                        attempted_upload = true;
                         let stride = (frame.width as usize) * 4;
                         uploaded = self.surface.upload_frame(
                             &frame.rgba,
@@ -1117,6 +1432,7 @@ impl TvState {
                         }
                     } else if now.saturating_sub(self.last_frame_ms) >= 100 {
                         // Show built-in test card if `mods/tv_media/` has no images yet.
+                        attempted_upload = true;
                         uploaded = self.upload_channel_frame(g);
                     }
                 }
@@ -1135,6 +1451,7 @@ impl TvState {
                     self.last_vsrf_seq = self.vsrf_frame.seq;
                 }
                 if (got || self.picture_dirty) && !self.vsrf_frame.bgra.is_empty() {
+                    attempted_upload = true;
                     let stride = (self.vsrf_frame.width as usize) * 4;
                     uploaded = self.surface.upload_frame(
                         &self.vsrf_frame.bgra,
@@ -1144,18 +1461,42 @@ impl TvState {
                         self.cfg.blit_params(true),
                     );
                 } else if !self.vsrf.is_connected() && now.saturating_sub(self.last_frame_ms) >= 100 {
+                    attempted_upload = true;
                     uploaded = self.upload_channel_frame(g);
                 }
             }
         }
 
-        if uploaded {
+        if attempted_upload && !uploaded {
+            self.consecutive_upload_failures = self.consecutive_upload_failures.saturating_add(1);
+            if self.consecutive_upload_failures >= 3 {
+                viper::log!(
+                    "in-game-tv: SgaImage upload failed {}x — recreating native GPU surface",
+                    self.consecutive_upload_failures
+                );
+                self.consecutive_upload_failures = 0;
+                if self.surface.recreate(self.cfg.resolution) {
+                    self.picture_dirty = true;
+                    self.last_frame_ms = 0;
+                    let front = self.surface.front_image();
+                    if let Some(b) = self.binding.as_mut() {
+                        if front == 0 || !b.update_image_ex(front, true) {
+                            self.binding = None;
+                            self.last_scan_ms = 0;
+                        }
+                    }
+                    self.recovery.schedule_post_bind_verify(now);
+                }
+            }
+        } else if uploaded {
+            self.consecutive_upload_failures = 0;
             self.last_frame_ms = now;
             self.picture_dirty = false;
             let front = self.surface.front_image();
             if let Some(b) = self.binding.as_mut() {
-                if !b.update_image(front) {
+                if !b.update_image_ex(front, force_reassert_slots) {
                     self.binding = None;
+                    self.last_scan_ms = 0;
                 }
             }
             let _ = self.surface.sync_pip(g, self.cfg.pip, true);
@@ -1716,6 +2057,9 @@ impl MenuHandler for TvMenu {
                             let mut s = self.0.borrow_mut();
                             if !s.cfg.enabled {
                                 s.set_power(g, true);
+                            }
+                            if s.binding.is_none() && s.cfg.auto_lock {
+                                let _ = s.auto_lock_best_nearby(g);
                             }
                             let ok = s.select_window(&entry);
                             s.cfg.save_to_settings(g);
@@ -2624,5 +2968,184 @@ mod tests {
             menu.close();
         }
         assert!(!menu.is_open());
+    }
+
+    #[test]
+    fn screen_recovery_scheduler_handles_alttab_focus_regain_and_post_bind_verify() {
+        let mut rec = ScreenRecoveryScheduler::new();
+        assert!(rec.is_foreground());
+        assert_eq!(rec.on_foreground(true, 1_000), FocusTransition::None);
+        assert!(!rec.poll_due(1_000));
+
+        // Initial TV bind schedules two post-bind verification passes (+450 ms and +1400 ms).
+        rec.schedule_post_bind_verify(2_000);
+        assert_eq!(rec.pending_count(), 2);
+        assert!(!rec.poll_due(2_449));
+        assert!(rec.poll_due(2_450));
+        assert!(!rec.poll_due(3_399));
+        assert!(rec.poll_due(3_400));
+        assert!(!rec.poll_due(4_000));
+
+        // Alt-Tab out (LostFocus) -> Alt-Tab back (RegainedFocus) schedules immediate +350 +1000 ms!
+        assert_eq!(rec.on_foreground(false, 5_000), FocusTransition::LostFocus);
+        assert!(!rec.is_foreground());
+        assert_eq!(rec.on_foreground(false, 5_500), FocusTransition::None);
+
+        assert_eq!(rec.on_foreground(true, 6_000), FocusTransition::RegainedFocus);
+        assert!(rec.is_foreground());
+        assert_eq!(rec.pending_count(), 3);
+        assert!(rec.poll_due(6_000), "immediate recovery pulse on Alt-Tab back");
+        assert!(!rec.poll_due(6_349));
+        assert!(rec.poll_due(6_350), "+350ms follow-up pulse for D3D12/shader settle");
+        assert!(!rec.poll_due(6_999));
+        assert!(rec.poll_due(7_000), "+1000ms final verification pulse");
+        assert!(!rec.poll_due(9_000));
+    }
+
+    #[test]
+    fn auto_lock_rebinds_same_tv_when_companion_streams_in_or_respawns() {
+        // Stable intact TV with companion already bound -> no redundant re-bind.
+        assert!(!should_upgrade_or_rebind_tv(
+            0x1000,
+            0x2000,
+            true,
+            250.0,
+            Some((0x3000, 0x4000)),
+            2,
+            BindingHealth::Intact,
+            0x1000,
+            0x2000,
+            true,
+            250.0,
+            Some((0x3000, 0x4000)),
+        ));
+
+        // Same TV prop initially bound BEFORE its T10 emissive screen companion streamed in:
+        // once T10 appears (`best_companion = Some`), MUST upgrade/re-bind automatically!
+        assert!(should_upgrade_or_rebind_tv(
+            0x1000,
+            0x2000,
+            true,
+            250.0,
+            None,
+            0,
+            BindingHealth::Intact,
+            0x1000,
+            0x2000,
+            true,
+            250.0,
+            Some((0x3000, 0x4000)),
+        ));
+
+        // Same TV prop where GTA VI respawned/replaced the T10 emissive companion entity
+        // (e.g. toggling in-game TV power): MUST re-bind onto the new companion!
+        assert!(should_upgrade_or_rebind_tv(
+            0x1000,
+            0x2000,
+            true,
+            250.0,
+            Some((0x3000, 0x4000)),
+            2,
+            BindingHealth::Intact,
+            0x1000,
+            0x2000,
+            true,
+            250.0,
+            Some((0x3999, 0x4999)),
+        ));
+
+        // Stale/invalidated binding health ALWAYS triggers re-bind.
+        assert!(should_upgrade_or_rebind_tv(
+            0x1000,
+            0x2000,
+            true,
+            250.0,
+            Some((0x3000, 0x4000)),
+            2,
+            BindingHealth::NeedsRebind,
+            0x1000,
+            0x2000,
+            true,
+            250.0,
+            Some((0x3000, 0x4000)),
+        ));
+    }
+
+    #[test]
+    fn black_frame_filter_holds_last_good_frame_across_alttab_glitches() {
+        use capture::{is_frame_all_black, BlackFrameDecision, BlackFrameFilter};
+
+        let black = vec![0u8; 64 * 36 * 4];
+        assert!(is_frame_all_black(&black, 64, 36));
+        let mut lit = black.clone();
+        // Paint a single bright pixel near the center so the 8x8 sample grid sees non-black content.
+        for y in 12..24 {
+            for x in 20..44 {
+                let off = (y * 64 + x) * 4;
+                lit[off] = 180;
+                lit[off + 1] = 120;
+                lit[off + 2] = 90;
+                lit[off + 3] = 255;
+            }
+        }
+        assert!(!is_frame_all_black(&lit, 64, 36));
+
+        let mut filt = BlackFrameFilter::default();
+        // Before any non-black frame arrives, allow frames through so startup never blocks.
+        assert_eq!(filt.evaluate(true), BlackFrameDecision::Publish);
+        // Once a real frame is captured, transient Alt-Tab black frames are held!
+        assert_eq!(filt.evaluate(false), BlackFrameDecision::Publish);
+        for i in 1..BlackFrameFilter::HOLD_LIMIT {
+            let dec = filt.evaluate(true);
+            if i == BlackFrameFilter::RESET_SURFACE_AT {
+                assert_eq!(dec, BlackFrameDecision::ResetSurfaceAndHold);
+            } else {
+                assert_eq!(dec, BlackFrameDecision::HoldLastGood);
+            }
+        }
+        // Genuine prolonged black screen eventually publishes after grace limit.
+        assert_eq!(filt.evaluate(true), BlackFrameDecision::Publish);
+        // Next real frame resets consecutive counter cleanly.
+        assert_eq!(filt.evaluate(false), BlackFrameDecision::Publish);
+        assert_eq!(filt.evaluate(true), BlackFrameDecision::HoldLastGood);
+    }
+
+    #[test]
+    fn preferred_window_reattach_and_standby_hold_survive_alttab() {
+        use capture::match_preferred_window;
+
+        let windows = vec![
+            WindowEntry {
+                hwnd: 101,
+                title: "PCSX2 v2.2 - Vice City Stories".into(),
+                class_name: "Qt6Window".into(),
+                category: WindowCategory::Emulator,
+                priority: 900,
+            },
+            WindowEntry {
+                hwnd: 202,
+                title: "RetroArch Mesen - Super Mario Bros. 3".into(),
+                class_name: "RetroArch".into(),
+                category: WindowCategory::Emulator,
+                priority: 899,
+            },
+        ];
+
+        // Even if RetroArch recreated its HWND or loaded a new ROM title after Alt-Tab,
+        // `match_preferred_window` re-attaches to RetroArch instead of jumping to PCSX2!
+        let reattached = match_preferred_window(
+            &windows,
+            "RetroArch Snes9x - Chrono Trigger",
+            "",
+        )
+        .expect("should re-attach to RetroArch by app prefix");
+        assert_eq!(reattached.hwnd, 202);
+
+        // Standby broadcast card must NOT overwrite a held RetroArch frame during a < 3s Alt-Tab
+        // re-attach, but DOES show when no frame was ever captured or after >= 3s disconnected.
+        assert!(!should_show_capture_standby(true, true, None, 10_000));
+        assert!(should_show_capture_standby(false, false, Some(10_000), 10_100));
+        assert!(!should_show_capture_standby(false, true, Some(10_000), 11_500));
+        assert!(should_show_capture_standby(false, true, Some(10_000), 13_000));
     }
 }
