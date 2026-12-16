@@ -35,14 +35,18 @@ use viper_rt::pad;
 use viper_rt::sys;
 use viper_rt::win32;
 
-use capture::{CaptureMethod, CapturedFrame, WindowCapturer, WindowEntry};
+use capture::{should_trigger_capture_stall, CaptureMethod, CapturedFrame, WindowCapturer, WindowEntry};
 use channels::BroadcastChannel;
-use gpu_tex::{AspectMode, BlitParams, PipMode, Resolution, TvGpuSurface};
+use gpu_tex::{
+    ease_out_cubic, AspectMode, BlitParams, PipMode, Resolution, TvGpuSurface, BRIGHTNESS_DEFAULT,
+    BRIGHTNESS_MAX, BRIGHTNESS_MIN, PIP_ZOOM_ANIM_MS,
+};
 use media::{MediaKind, MediaLibrary};
 use tv_target::{
     compute_focus_camera_with_clearance, desired_focus_distance, find_companion_for_tv,
-    scan_nearby_tvs, should_upgrade_or_rebind_tv, ActiveTvBinding, BindingHealth, FocusClearance,
-    SafehouseSpot, ShaderTarget, TvCandidate, FOCUS_WALL_MARGIN_M, POOL_BUILDING, SAFEHOUSE_SPOTS,
+    scan_nearby_tvs, should_upgrade_or_rebind_tv, try_revalidate_cached_tv, ActiveTvBinding,
+    BindingHealth, FocusClearance, SafehouseSpot, ShaderTarget, TvCandidate, FOCUS_WALL_MARGIN_M,
+    POOL_BUILDING, SAFEHOUSE_SPOTS,
 };
 use vsrf::{VsrfConsumer, VsrfFrame};
 
@@ -56,6 +60,9 @@ const PAGE_PICTURE: u32 = 5;
 
 const FPS_OPTIONS: &[u32] = &[15, 24, 30, 45, 60];
 const SLIDESHOW_OPTIONS: &[u32] = &[0, 5, 10, 20, 60];
+const BRIGHTNESS_STEPS: &[u16] = &[50, 75, 100, 120, 140, 170, 200, 250, 300];
+/// Default world scan radius (m) for nearby in-world TVs (matches active idle cutoff).
+const TV_SCAN_RADIUS_M: f32 = 18.0;
 /// Require the player to have a valid in-world position for 1.5 s before auto-allocating GPU
 /// textures, scanning nearby TVs, or starting capture (never runs on Start Menu / loading screens).
 const IN_WORLD_SETTLE_MS: u64 = 1500;
@@ -68,7 +75,17 @@ const FOCUS_EXIT_GRACE_MS: u64 = 250;
 const FOCUS_EXIT_GRACE_CAP_MS: u64 = 650;
 const FOCUS_EXIT_CHORD_MASK: u16 = pad::BTN_LEFT_THUMB | pad::BTN_RIGHT_THUMB;
 const FOCUS_ON_HINT: &str = "Focus / Emulator Pass-Through ON — Press Esc or hold L3+R3 to exit";
+const FOCUS_PIP_ON_HINT: &str =
+    "Focus / Emulator Pass-Through ON (PiP Zoom) — Press Esc or hold L3+R3 to exit";
 const FOCUS_OFF_MSG: &str = "Focus / Emulator Pass-Through OFF";
+
+/// Pure decision helper: when Picture-in-Picture is active (`mode != PipMode::Off`), Focus /
+/// Emulator Pass-Through Mode zooms the PiP screen to a centered 88% Theater overlay instead of
+/// aiming the 3D world camera at a TV prop!
+#[inline]
+pub const fn focus_uses_pip_zoom(mode: PipMode) -> bool {
+    !matches!(mode, PipMode::Off)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FocusExitReason {
@@ -466,9 +483,13 @@ impl TvSource {
 }
 
 /// Persisted mod configuration (synced with `mods/viper_in_game_tv.toml` and `viper_in_game_tv.ui.html`).
+///
+/// NOTE: `auto_power_on` controls ONLY whether the TV starts powered on at game launch (default
+/// `false` so merely having the mod installed costs 0.0 FPS and performs zero startup scans).
+/// Toggling `TV Power` in-game changes live session power without enabling `auto_power_on`!
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TvConfig {
-    pub enabled: bool,
+    pub auto_power_on: bool,
     pub source: TvSource,
     pub channel: BroadcastChannel,
     pub window_filter: String,
@@ -487,7 +508,7 @@ pub struct TvConfig {
 impl Default for TvConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            auto_power_on: false,
             source: TvSource::Channel,
             channel: BroadcastChannel::Synthwave,
             window_filter: String::new(),
@@ -497,7 +518,7 @@ impl Default for TvConfig {
             aspect: AspectMode::Fit,
             pip: PipMode::Off,
             slideshow_secs: 10,
-            brightness: 100,
+            brightness: BRIGHTNESS_DEFAULT,
             crt_scanlines: false,
             auto_lock: true,
             include_buildings: false,
@@ -509,8 +530,8 @@ impl TvConfig {
     fn load_from_settings(g: &Game<'_>) -> Self {
         let s = g.settings();
         let mut c = Self::default();
-        if let Some(v) = s.get_bool("enabled") {
-            c.enabled = v;
+        if let Some(v) = s.get_bool("auto_power_on") {
+            c.auto_power_on = v;
         }
         if let Some(v) = s.get("source") {
             c.source = TvSource::parse(&v);
@@ -540,7 +561,7 @@ impl TvConfig {
             c.slideshow_secs = (v as u32).min(300);
         }
         if let Some(v) = s.get_u64("brightness") {
-            c.brightness = (v as u16).clamp(50, 150);
+            c.brightness = (v as u16).clamp(BRIGHTNESS_MIN, BRIGHTNESS_MAX);
         }
         if let Some(v) = s.get_bool("crt_scanlines") {
             c.crt_scanlines = v;
@@ -556,7 +577,7 @@ impl TvConfig {
 
     fn save_to_settings(&self, g: &Game<'_>) {
         let s = g.settings();
-        let _ = s.set("enabled", self.enabled);
+        let _ = s.set("auto_power_on", self.auto_power_on);
         let _ = s.set("source", self.source.key());
         let _ = s.set("channel", self.channel.key());
         let _ = s.set("window_filter", &self.window_filter);
@@ -586,8 +607,12 @@ impl TvConfig {
 /// Complete live runtime state of the In-Game TV mod.
 struct TvState {
     cfg: TvConfig,
+    /// Live session TV power state (ALWAYS starts from `cfg.auto_power_on`, default `false`!).
+    tv_power: bool,
     surface: TvGpuSurface,
     binding: Option<ActiveTvBinding>,
+    /// Last successfully bound TV entity for O(1) `< 0.2 ms` re-lock when toggling TV Power ON.
+    cached_tv: Option<TvCandidate>,
     candidates: Vec<TvCandidate>,
     cand_cursor: usize,
     capturer: WindowCapturer,
@@ -597,6 +622,8 @@ struct TvState {
     last_capture_seq: u64,
     last_capture_rx_ms: u64,
     last_capture_kick_ms: u64,
+    capture_resumed_ms: u64,
+    capture_was_active: bool,
     capture_disconnected_since_ms: Option<u64>,
     consecutive_upload_failures: u8,
     recovery: ScreenRecoveryScheduler,
@@ -609,6 +636,10 @@ struct TvState {
     focus_mode: bool,
     focus_cam: Option<Camera>,
     focus_flip_side: bool,
+    pip_zoom_from: f32,
+    pip_zoom_target: f32,
+    pip_zoom_start_ms: u64,
+    pip_zoom_cur: f32,
     focus_exit: FocusExitDetector,
     focus_exit_grace_until_ms: u64,
     focus_exit_grace_cap_ms: u64,
@@ -633,10 +664,13 @@ struct TvState {
 
 impl TvState {
     fn new(cfg: TvConfig) -> Self {
+        let tv_power = cfg.auto_power_on;
         Self {
             cfg,
+            tv_power,
             surface: TvGpuSurface::new(),
             binding: None,
+            cached_tv: None,
             candidates: Vec::new(),
             cand_cursor: 0,
             capturer: WindowCapturer::new(),
@@ -646,6 +680,8 @@ impl TvState {
             last_capture_seq: 0,
             last_capture_rx_ms: 0,
             last_capture_kick_ms: 0,
+            capture_resumed_ms: 0,
+            capture_was_active: false,
             capture_disconnected_since_ms: None,
             consecutive_upload_failures: 0,
             recovery: ScreenRecoveryScheduler::new(),
@@ -658,6 +694,10 @@ impl TvState {
             focus_mode: false,
             focus_cam: None,
             focus_flip_side: false,
+            pip_zoom_from: 0.0,
+            pip_zoom_target: 0.0,
+            pip_zoom_start_ms: 0,
+            pip_zoom_cur: 0.0,
             focus_exit: FocusExitDetector::default(),
             focus_exit_grace_until_ms: 0,
             focus_exit_grace_cap_ms: 0,
@@ -733,26 +773,48 @@ impl TvState {
             .is_some_and(is_valid_world_pos)
     }
 
+    /// Attempts an O(1) `< 0.2 ms` re-lock onto the last validated TV entity without scanning any
+    /// entity pools (used when toggling `TV Power` OFF -> ON right in front of Jason's TV!).
+    fn try_relock_cached_tv(&mut self, g: &Game<'_>) -> bool {
+        let Some(cached) = self.cached_tv.as_ref() else {
+            return false;
+        };
+        let Ok(ppos) = g.player().and_then(|p| p.position()) else {
+            return false;
+        };
+        let Some(fresh) = try_revalidate_cached_tv(cached, ppos, TV_SCAN_RADIUS_M) else {
+            return false;
+        };
+        self.bind_candidate(g, fresh)
+    }
+
     fn set_power(&mut self, g: &Game<'_>, on: bool) {
-        self.cfg.enabled = on;
-        self.cfg.save_to_settings(g);
+        self.tv_power = on;
         if on {
+            let now = sys::now_ms();
             self.picture_dirty = true;
             self.last_frame_ms = 0;
             self.last_scan_ms = 0;
             self.last_scan_pos = None;
             self.last_uploaded_gen = None;
+            self.last_capture_rx_ms = 0;
+            self.last_capture_kick_ms = 0;
+            self.capture_resumed_ms = now;
+            self.capture_was_active = false;
+            self.capture_disconnected_since_ms = None;
             self.consecutive_upload_failures = 0;
             self.capturer.update_blit_params(self.cfg.blit_params(true));
             // Only allocate GPU resources & scan if the player is actually spawned in-world.
             if Self::is_in_world(g) {
-                let now = sys::now_ms();
                 if self.in_world_since_ms.is_none() {
                     self.in_world_since_ms = Some(now.saturating_sub(IN_WORLD_SETTLE_MS));
                 }
                 let _ = self.surface.ensure(self.cfg.resolution);
                 if self.cfg.auto_lock && self.binding.is_none() {
-                    let _ = self.auto_lock_best_nearby(g);
+                    // Instant O(1) < 0.2 ms cached re-lock before ever scanning entity pools!
+                    if !self.try_relock_cached_tv(g) {
+                        let _ = self.auto_lock_best_nearby(g);
+                    }
                 }
                 if self.cfg.source == TvSource::Capture {
                     self.request_window_scan_async(now);
@@ -761,6 +823,9 @@ impl TvState {
                 }
             }
         } else {
+            self.capture_was_active = false;
+            self.last_capture_rx_ms = 0;
+            self.capture_resumed_ms = 0;
             self.exit_focus(g);
             self.capturer.stop();
             self.restore_tv();
@@ -793,7 +858,7 @@ impl TvState {
             pos,
             Some(cam.position),
             Some(cam_fwd),
-            22.0,
+            TV_SCAN_RADIUS_M,
             self.cfg.include_buildings,
         );
         let elapsed_ms = sys::now_ms().saturating_sub(t0);
@@ -882,7 +947,9 @@ impl TvState {
                     b.bound_slot_count(),
                     b.companion_slot_count()
                 );
+                viper::log!("in-game-tv: shaders {}", b.describe_binding_shaders());
             }
+            self.cached_tv = Some(b.candidate.clone());
             self.focus_flip_side = Self::saved_flip_side(g, b.candidate.model_hash);
             self.binding = Some(b);
             self.picture_dirty = true;
@@ -1054,6 +1121,8 @@ impl TvState {
             let ok = self.capturer.start(best.hwnd, &best.title, w, h, self.cfg.fps);
             if ok {
                 self.capture_disconnected_since_ms = None;
+                self.last_capture_rx_ms = 0;
+                self.capture_resumed_ms = now_ms;
                 self.picture_dirty = true;
                 self.last_frame_ms = 0;
                 self.last_uploaded_gen = None;
@@ -1083,8 +1152,11 @@ impl TvState {
     }
 
     fn select_window(&mut self, entry: &WindowEntry) -> bool {
+        let now = sys::now_ms();
         let (w, h) = self.cfg.resolution.dims();
         self.last_capture_seq = 0;
+        self.last_capture_rx_ms = 0;
+        self.capture_resumed_ms = now;
         self.cfg.source = TvSource::Capture;
         self.preferred_window_title = entry.title.clone();
         self.capture_disconnected_since_ms = None;
@@ -1300,11 +1372,28 @@ impl TvState {
             }
         }
         self.manual_lock = false;
+        self.cached_tv = None;
         self.last_scan_pos = None;
-        if self.cfg.enabled {
+        if self.tv_power {
             self.restore_tv();
             self.last_scan_ms = 0;
         }
+    }
+
+    fn current_pip_zoom(&mut self, now_ms: u64) -> (f32, bool) {
+        if (self.pip_zoom_cur - self.pip_zoom_target).abs() <= 1e-4 {
+            self.pip_zoom_cur = self.pip_zoom_target;
+            return (self.pip_zoom_cur, false);
+        }
+        let elapsed = now_ms.saturating_sub(self.pip_zoom_start_ms);
+        let raw_t = (elapsed as f32 / PIP_ZOOM_ANIM_MS as f32).clamp(0.0, 1.0);
+        let eased = ease_out_cubic(raw_t);
+        self.pip_zoom_cur = self.pip_zoom_from + (self.pip_zoom_target - self.pip_zoom_from) * eased;
+        let still_anim = raw_t < 1.0;
+        if !still_anim {
+            self.pip_zoom_cur = self.pip_zoom_target;
+        }
+        (self.pip_zoom_cur, still_anim)
     }
 
     fn enter_focus(&mut self, g: &Game<'_>) {
@@ -1318,21 +1407,50 @@ impl TvState {
         self.focus_exit.arm(esc_down, l3_r3_down);
         self.last_focus_hint_ms = now;
         let _ = controls::disable_all_for(g, 250);
-        viper::log!("in-game-tv: focus/emulator pass-through ON (Esc or hold L3+R3 0.65s to exit)");
 
+        if focus_uses_pip_zoom(self.cfg.pip) {
+            // Picture-in-Picture is active: smoothly zoom the PiP screen to a centered 88% Theater
+            // viewport with full emulator controller pass-through instead of aiming the 3D camera
+            // at an in-world TV prop!
+            if !self.tv_power {
+                self.set_power(g, true);
+            }
+            if let Some(cam) = self.focus_cam.take() {
+                let _ = g.stop_rendering_cameras(150);
+                cam.destroy();
+            }
+            self.pip_zoom_from = self.pip_zoom_cur;
+            self.pip_zoom_target = 1.0;
+            self.pip_zoom_start_ms = now;
+            let (z, _) = self.current_pip_zoom(now);
+            let _ = self.surface.sync_pip(g, self.cfg.pip, self.tv_power, z);
+            viper::log!(
+                "in-game-tv: focus/emulator pass-through ON (PiP Theater Zoom — Esc or hold L3+R3 0.65s to exit)"
+            );
+            return;
+        }
+
+        viper::log!("in-game-tv: focus/emulator pass-through ON (Esc or hold L3+R3 0.65s to exit)");
         // Position a level, eye-height viewing camera directly in front of the TV's true 3D screen
         // center, auto-oriented to the player's side and clamped safely inside room walls/windows.
         self.apply_focus_camera(g, 380, true);
     }
 
     fn exit_focus(&mut self, g: &Game<'_>) {
-        if !self.focus_mode && self.focus_cam.is_none() {
+        if !self.focus_mode && self.focus_cam.is_none() && self.pip_zoom_target <= 0.0 {
             return;
         }
         let now = sys::now_ms();
         self.focus_mode = false;
         self.focus_exit_grace_until_ms = now.saturating_add(FOCUS_EXIT_GRACE_MS);
         self.focus_exit_grace_cap_ms = now.saturating_add(FOCUS_EXIT_GRACE_CAP_MS);
+        if self.pip_zoom_cur > 0.0 || self.pip_zoom_target > 0.0 {
+            self.pip_zoom_from = self.pip_zoom_cur;
+            self.pip_zoom_target = 0.0;
+            self.pip_zoom_start_ms = now;
+            let (z, _) = self.current_pip_zoom(now);
+            let _ = self.surface.sync_pip(g, self.cfg.pip, self.tv_power, z);
+        }
         if let Some(cam) = self.focus_cam.take() {
             let _ = g.stop_rendering_cameras(300);
             cam.destroy();
@@ -1343,10 +1461,11 @@ impl TvState {
     fn tick(&mut self, g: &Game<'_>) {
         // Strict zero-cost fast-path when TV Power is OFF and Focus Mode is inactive:
         // ZERO sys::now_ms(), ZERO player queries, ZERO Win32 calls -> literally 0.0 FPS impact!
-        if !self.focus_mode && self.focus_exit_grace_until_ms == 0 && !self.cfg.enabled {
+        if !self.focus_mode && self.focus_exit_grace_until_ms == 0 && !self.tv_power {
             if let Some(found) = self.capturer.poll_windows() {
                 self.windows = found;
             }
+            self.capture_was_active = false;
             self.capturer.set_paused(true);
             return;
         }
@@ -1394,7 +1513,8 @@ impl TvState {
             self.windows = found;
         }
 
-        if !self.cfg.enabled {
+        if !self.tv_power {
+            self.capture_was_active = false;
             self.capturer.set_paused(true);
             return;
         }
@@ -1404,11 +1524,13 @@ impl TvState {
         let player_pos = g.player().ok().and_then(|p| p.position().ok());
         let Some(ppos) = player_pos.filter(|&p| is_valid_world_pos(p)) else {
             self.in_world_since_ms = None;
+            self.capture_was_active = false;
             self.capturer.set_paused(true);
             return;
         };
         let first_world = *self.in_world_since_ms.get_or_insert(now);
         if !in_world_ready(Some(first_world), now) {
+            self.capture_was_active = false;
             self.capturer.set_paused(true);
             return;
         }
@@ -1459,6 +1581,8 @@ impl TvState {
                     self.capturer.target_alive()
                 );
                 self.capturer.request_surface_reset();
+                self.last_capture_rx_ms = 0;
+                self.capture_resumed_ms = now;
                 self.last_uploaded_gen = None;
                 if self.cfg.source == TvSource::Capture
                     && (!self.capturer.is_capturing() || !self.capturer.target_alive())
@@ -1469,7 +1593,9 @@ impl TvState {
                     self.manual_lock = false;
                     self.last_scan_ms = 0;
                     self.last_scan_pos = None;
-                    let _ = self.auto_lock_best_nearby(g);
+                    if !self.try_relock_cached_tv(g) {
+                        let _ = self.auto_lock_best_nearby(g);
+                    }
                 }
             }
         }
@@ -1527,10 +1653,10 @@ impl TvState {
         let pip_active = self.cfg.pip != PipMode::Off;
         let is_near_tv = dist_to_tv_m.is_some_and(|d| d <= TV_ACTIVE_MAX_DIST_M);
 
-        // Validate existing TV binding & live shader slot integrity (500 ms when watching, 1500 ms
+        // Validate existing TV binding & live shader slot integrity (350 ms when watching, 1500 ms
         // when > 18 m away) — catches stream-out AND GTA VI TV-script shader-slot overwrites.
         let health_interval = if is_near_tv || pip_active || self.focus_mode {
-            500
+            350
         } else {
             1500
         };
@@ -1622,7 +1748,7 @@ impl TvState {
             .as_ref()
             .map(|b| ppos.distance(b.candidate.world_center));
         let cadence = compute_active_cadence(
-            self.cfg.enabled,
+            self.tv_power,
             self.binding.is_some(),
             pip_active,
             self.focus_mode,
@@ -1631,15 +1757,32 @@ impl TvState {
             self.cfg.source == TvSource::Channel,
         );
         let ActiveCadence::Active { target_fps } = cadence else {
+            self.capture_was_active = false;
             self.capturer.set_paused(true);
             return;
         };
 
         let is_capture_source = self.cfg.source == TvSource::Capture;
+        if is_capture_source && !self.capture_was_active {
+            // Waking from Power OFF or > 18 m Idle sleep: arm fresh stall grace window so we
+            // NEVER falsely log `capture stall` while the worker warms up its first frame!
+            self.capture_was_active = true;
+            self.capture_resumed_ms = now;
+            self.last_capture_rx_ms = 0;
+            self.last_capture_kick_ms = 0;
+        } else if !is_capture_source {
+            self.capture_was_active = false;
+        }
         self.capturer.set_paused(!is_capture_source);
         if is_capture_source && self.last_effective_cap_fps != target_fps {
             self.last_effective_cap_fps = target_fps;
             self.capturer.set_effective_fps(target_fps);
+        }
+
+        // Drive smooth 60 FPS PiP Focus Zoom animation even between video upload ticks.
+        let (pip_zoom, pip_animating) = self.current_pip_zoom(now);
+        if pip_active && pip_animating {
+            let _ = self.surface.sync_pip(g, self.cfg.pip, true, pip_zoom);
         }
 
         // Frame pacing (distance-adaptive: 30 FPS close/Focus/PiP, 15 FPS at 6-18 m, 0 FPS > 18 m).
@@ -1677,18 +1820,21 @@ impl TvState {
                             self.capture_frame.seq
                         );
                     }
-                } else if self.capturer.is_capturing()
-                    && self.recovery.is_foreground()
-                    && self.last_capture_rx_ms != 0
-                    && now.saturating_sub(self.last_capture_rx_ms) >= 2000
-                    && now.saturating_sub(self.last_capture_kick_ms) >= 2500
-                {
-                    // Silent GDI/DWM capture stall: rebuild capture surfaces & rescan.
+                } else if should_trigger_capture_stall(
+                    self.capturer.is_capturing(),
+                    self.recovery.is_foreground(),
+                    self.last_capture_rx_ms,
+                    self.capture_resumed_ms,
+                    self.last_capture_kick_ms,
+                    now,
+                ) {
+                    // Genuine foreground capture stall after grace window: rebuild GDI surfaces.
                     self.last_capture_kick_ms = now;
+                    let ref_ms = self.last_capture_rx_ms.max(self.capture_resumed_ms);
                     let st = self.capturer.stats();
                     viper::log!(
                         "in-game-tv: capture stall ({}ms since frame, method={}, black_held={}, unresp={}) — resetting surfaces",
-                        now.saturating_sub(self.last_capture_rx_ms),
+                        now.saturating_sub(ref_ms),
                         st.method.name(),
                         st.black_held,
                         st.unresponsive_skips
@@ -1863,7 +2009,7 @@ impl TvState {
                     self.last_scan_pos = None;
                 }
             }
-            let _ = self.surface.sync_pip(g, self.cfg.pip, true);
+            let _ = self.surface.sync_pip(g, self.cfg.pip, true, pip_zoom);
         }
     }
 
@@ -1913,6 +2059,7 @@ fn register(m: &mut Mod) {
         let cfg = TvConfig::load_from_settings(g);
         let should_start_tick = {
             let mut s = st_start.borrow_mut();
+            s.tv_power = cfg.auto_power_on;
             s.cfg = cfg;
             s.picture_dirty = true;
             let start = !s.tick_started;
@@ -1939,17 +2086,32 @@ fn register(m: &mut Mod) {
     let st = Rc::clone(&state);
     m.unbound_action("toggle_tv", move |g| {
         let mut s = st.borrow_mut();
-        let next = !s.cfg.enabled;
+        let next = !s.tv_power;
         s.set_power(g, next);
-        let msg = if next { "In-Game TV: ON" } else { "In-Game TV: OFF (vanilla restored)" };
-        g.notify(msg)
+        let msg = if next {
+            match s.binding.as_ref() {
+                Some(b) => format!("In-Game TV: ON ({})", b.candidate.short_label()),
+                None => "In-Game TV: ON (No TV within 18m — walk near a TV or enable PiP)".into(),
+            }
+        } else {
+            "In-Game TV: OFF (Vanilla TV restored)".into()
+        };
+        g.notify(&msg)
     });
 
     let st = Rc::clone(&state);
     m.unbound_action("focus_tv", move |g| {
         let mut s = st.borrow_mut();
         let on = s.toggle_focus(g);
-        let msg = if on { FOCUS_ON_HINT } else { FOCUS_OFF_MSG };
+        let msg = if on {
+            if focus_uses_pip_zoom(s.cfg.pip) {
+                FOCUS_PIP_ON_HINT
+            } else {
+                FOCUS_ON_HINT
+            }
+        } else {
+            FOCUS_OFF_MSG
+        };
         g.notify(msg)
     });
 
@@ -1971,7 +2133,7 @@ fn register(m: &mut Mod) {
     let st = Rc::clone(&state);
     m.unbound_action("next_tv", move |g| {
         let mut s = st.borrow_mut();
-        if !s.cfg.enabled {
+        if !s.tv_power {
             s.set_power(g, true);
         }
         match s.cycle_next_tv(g) {
@@ -2049,10 +2211,10 @@ impl TvMenu {
             PAGE_MAIN,
             "In-Game TV",
             vec![
-                Row::toggle("TV Power", s.cfg.enabled)
-                    .description("Stream live video onto the locked in-world TV and/or PiP."),
+                Row::toggle("TV Power", s.tv_power)
+                    .description("Stream live video onto the locked in-world TV and/or PiP (starts OFF on launch for 0 FPS idle overhead)."),
                 Row::toggle("Focus / Emulator Pass-Through", s.focus_mode)
-                    .description("Closes menu, aims camera at the TV, and freezes GTA controls so your gamepad drives PCSX2/RetroArch (Esc or hold L3+R3 to exit)."),
+                    .description("Closes menu, zooms PiP to Theater view (or aims camera at the TV prop when PiP is Off), and freezes GTA controls for PCSX2/RetroArch (Esc or hold L3+R3 to exit)."),
                 Row::action("Video Source")
                     .detail(format!("{} ({})", s.cfg.source.label(), src_detail))
                     .description("Cycle between live desktop/emulator capture, broadcast channels, local media, or VSRF."),
@@ -2222,7 +2384,7 @@ impl TvMenu {
                     .description("Cycle how 4:3 PS2/retro or ultrawide sources fit the 16:9 TV."),
                 Row::action("Brightness")
                     .detail(format!("{}%", s.cfg.brightness))
-                    .description("Step screen brightness (50% - 150%) for daytime or dark safehouses."),
+                    .description("Step screen brightness & shadow lift (50% - 300%, default 140%) for sunlit interiors."),
                 Row::toggle("Retro CRT Scanlines", s.cfg.crt_scanlines)
                     .description("Subtle classic CRT scanline filter (great for PS2/RetroArch!)."),
                 Row::action("Picture-in-Picture Fallback")
@@ -2230,6 +2392,8 @@ impl TvMenu {
                     .description("Cycle floating screen mode for watching even away from a TV prop."),
                 Row::toggle("Auto-Lock Nearest TV", s.cfg.auto_lock)
                     .description("Automatically lock onto the nearest TV prop when powered on."),
+                Row::toggle("Auto Power On at Launch", s.cfg.auto_power_on)
+                    .description("Automatically power the TV on when GTA VI loads (OFF by default for 0 FPS overhead)."),
             ],
         )
     }
@@ -2264,7 +2428,7 @@ impl MenuHandler for TvMenu {
                 }
                 return Err(Error::Refused("Exit TV Focus Mode first (Esc or hold L3+R3)"));
             }
-            if s.candidates.is_empty() {
+            if s.tv_power && s.candidates.is_empty() {
                 s.refresh_candidates(g);
             }
         }
@@ -2285,8 +2449,24 @@ impl MenuHandler for TvMenu {
                 let mut close_menu_for_focus = false;
                 {
                     let mut s = self.0.borrow_mut();
+                    let mut power_toast: Option<String> = None;
                     match (page, row) {
-                        (PAGE_MAIN, 0) => s.set_power(g, on),
+                        (PAGE_MAIN, 0) => {
+                            s.set_power(g, on);
+                            power_toast = Some(if on {
+                                match s.binding.as_ref() {
+                                    Some(b) => {
+                                        format!("In-Game TV: ON ({})", b.candidate.short_label())
+                                    }
+                                    None => {
+                                        "In-Game TV: ON (No TV within 18m — walk near a TV or enable PiP)"
+                                            .into()
+                                    }
+                                }
+                            } else {
+                                "In-Game TV: OFF (Vanilla TV restored)".into()
+                            });
+                        }
                         (PAGE_MAIN, 1) => {
                             if on {
                                 s.enter_focus(g);
@@ -2315,12 +2495,24 @@ impl MenuHandler for TvMenu {
                             s.cfg.auto_lock = on;
                             s.cfg.save_to_settings(g);
                         }
+                        (PAGE_PICTURE, 7) => {
+                            s.cfg.auto_power_on = on;
+                            s.cfg.save_to_settings(g);
+                        }
                         _ => {}
+                    }
+                    if let Some(msg) = power_toast {
+                        let _ = g.notify(&msg);
                     }
                 }
                 if close_menu_for_focus {
                     menu.close();
-                    let _ = g.notify(FOCUS_ON_HINT);
+                    let hint = if focus_uses_pip_zoom(self.0.borrow().cfg.pip) {
+                        FOCUS_PIP_ON_HINT
+                    } else {
+                        FOCUS_ON_HINT
+                    };
+                    let _ = g.notify(hint);
                     return Ok(());
                 }
                 self.refresh_current_page(menu);
@@ -2345,7 +2537,7 @@ impl MenuHandler for TvMenu {
                 (PAGE_MAIN, 3) => {
                     let ok = {
                         let mut s = self.0.borrow_mut();
-                        if !s.cfg.enabled {
+                        if !s.tv_power {
                             s.set_power(g, true);
                         }
                         s.lock_best_nearby(g)
@@ -2353,7 +2545,7 @@ impl MenuHandler for TvMenu {
                     let _ = g.notify(if ok {
                         "Locked onto nearest TV prop"
                     } else {
-                        "No TV prop found within 22m"
+                        "No TV prop found within 18m"
                     });
                     self.refresh_current_page(menu);
                 }
@@ -2403,7 +2595,7 @@ impl MenuHandler for TvMenu {
                     let ok = {
                         let mut s = self.0.borrow_mut();
                         s.cfg.source = TvSource::Capture;
-                        if !s.cfg.enabled {
+                        if !s.tv_power {
                             s.set_power(g, true);
                         }
                         s.last_window_scan_ms = 0;
@@ -2422,11 +2614,13 @@ impl MenuHandler for TvMenu {
                     if let Some(entry) = picked {
                         let ok = {
                             let mut s = self.0.borrow_mut();
-                            if !s.cfg.enabled {
+                            if !s.tv_power {
                                 s.set_power(g, true);
                             }
                             if s.binding.is_none() && s.cfg.auto_lock {
-                                let _ = s.auto_lock_best_nearby(g);
+                                if !s.try_relock_cached_tv(g) {
+                                    let _ = s.auto_lock_best_nearby(g);
+                                }
                             }
                             let ok = s.select_window(&entry);
                             s.cfg.save_to_settings(g);
@@ -2501,7 +2695,7 @@ impl MenuHandler for TvMenu {
                     let res = {
                         let mut s = self.0.borrow_mut();
                         s.cfg.source = TvSource::Media;
-                        if !s.cfg.enabled {
+                        if !s.tv_power {
                             s.set_power(g, true);
                         }
                         s.media.load_index(idx, sys::now_ms())
@@ -2520,7 +2714,7 @@ impl MenuHandler for TvMenu {
                 (PAGE_TARGET, 0) => {
                     let ok = {
                         let mut s = self.0.borrow_mut();
-                        if !s.cfg.enabled {
+                        if !s.tv_power {
                             s.set_power(g, true);
                         }
                         s.lock_best_nearby(g)
@@ -2528,14 +2722,14 @@ impl MenuHandler for TvMenu {
                     let _ = g.notify(if ok {
                         "Locked onto best nearby TV prop"
                     } else {
-                        "No TV props found within 22m"
+                        "No TV props found within 18m"
                     });
                     self.refresh_current_page(menu);
                 }
                 (PAGE_TARGET, 1) => {
                     let res = {
                         let mut s = self.0.borrow_mut();
-                        if !s.cfg.enabled {
+                        if !s.tv_power {
                             s.set_power(g, true);
                         }
                         s.cycle_next_tv(g)
@@ -2564,7 +2758,7 @@ impl MenuHandler for TvMenu {
                             let label = c.short_label();
                             let ok = {
                                 let mut s = self.0.borrow_mut();
-                                if !s.cfg.enabled {
+                                if !s.tv_power {
                                     s.set_power(g, true);
                                 }
                                 s.manual_lock = true;
@@ -2618,11 +2812,11 @@ impl MenuHandler for TvMenu {
                 (PAGE_PICTURE, 3) => {
                     {
                         let mut s = self.0.borrow_mut();
-                        s.cfg.brightness = if s.cfg.brightness >= 150 {
-                            50
-                        } else {
-                            (s.cfg.brightness + 10).min(150)
-                        };
+                        let cur = BRIGHTNESS_STEPS
+                            .iter()
+                            .position(|&b| b > s.cfg.brightness)
+                            .unwrap_or(0);
+                        s.cfg.brightness = BRIGHTNESS_STEPS[cur];
                         s.cfg.save_to_settings(g);
                         let params = s.cfg.blit_params(true);
                         s.capturer.update_blit_params(params);
@@ -2637,8 +2831,15 @@ impl MenuHandler for TvMenu {
                         let pip = s.cfg.pip.next();
                         s.cfg.pip = pip;
                         s.cfg.save_to_settings(g);
-                        let on = s.cfg.enabled;
-                        let _ = s.surface.sync_pip(g, pip, on);
+                        let on = s.tv_power;
+                        let z = if s.focus_mode && focus_uses_pip_zoom(pip) {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        s.pip_zoom_cur = z;
+                        s.pip_zoom_target = z;
+                        let _ = s.surface.sync_pip(g, pip, on, z);
                     }
                     self.refresh_current_page(menu);
                 }
@@ -3493,10 +3694,10 @@ mod tests {
     #[test]
     fn desktop_visible_capture_and_instance_table_and_companion_probe_helpers() {
         use capture::{desktop_probe_points, desktop_visibility_hits_enough, CaptureMethod};
-        use tv_target::{instance_slot_addr, INSTANCE_DATA_TABLE_OFFSET};
+        use tv_target::instance_slot_addr;
 
-        // grcInstanceData texture table lives at *(data + 0x10), indexed by slot * 8.
-        assert_eq!(INSTANCE_DATA_TABLE_OFFSET, 0x10);
+        // grcInstanceData texture table is indexed directly at `data + slot * 8` (verified from
+        // `GRC_INSTANCE_GET_TEXTURE_VIEW`: `mov rax, qword ptr [rcx + rdx*8]`).
         assert_eq!(instance_slot_addr(0, 3), None);
         assert_eq!(instance_slot_addr(0x1_0000_0000, 5), Some(0x1_0000_0028));
         assert_eq!(instance_slot_addr(usize::MAX - 4, 2), None);
@@ -3648,5 +3849,153 @@ mod tests {
         assert!(should_upload_frame_gen(Some(gen1), gen1, true));
         assert!(should_upload_frame_gen(Some(gen1), gen2, false));
         assert!(should_upload_frame_gen(Some(gen1), gen_resurf, false));
+    }
+
+    #[test]
+    fn default_tv_power_is_off_on_launch_and_separate_from_auto_power_on() {
+        let cfg = TvConfig::default();
+        assert!(!cfg.auto_power_on, "Auto Power On at Launch must default to false");
+        assert_eq!(cfg.brightness, BRIGHTNESS_DEFAULT);
+        let state = TvState::new(cfg);
+        assert!(!state.tv_power, "TV Power must start OFF by default on launch");
+
+        let mut auto_cfg = TvConfig::default();
+        auto_cfg.auto_power_on = true;
+        let auto_state = TvState::new(auto_cfg);
+        assert!(auto_state.tv_power, "TV Power starts ON only when auto_power_on is enabled");
+    }
+
+    #[test]
+    fn wake_from_idle_and_power_toggle_never_trigger_false_capture_stall() {
+        use capture::{
+            should_trigger_capture_stall, CAPTURE_STALL_GRACE_MS, CAPTURE_STALL_TIMEOUT_MS,
+        };
+
+        // Reproduces Anna's v0.1.7 log: Power OFF at 18.4s -> Power ON at 24.7s (resumed_ms=24_730),
+        // tick at 26.4s (`now - resumed = 1.7s < 4.0s grace`) MUST NOT fire a false capture stall!
+        assert!(!should_trigger_capture_stall(true, true, 0, 24_730, 0, 26_430));
+        // Even if an older `last_rx_ms` timestamp existed from before Power OFF, waking with a
+        // fresh `capture_resumed_ms` suppresses false stall triggers for the full 4.0s grace window!
+        assert!(!should_trigger_capture_stall(true, true, 18_555, 24_730, 0, 26_430));
+        assert!(!should_trigger_capture_stall(
+            true,
+            true,
+            18_555,
+            24_730,
+            0,
+            24_730 + CAPTURE_STALL_GRACE_MS - 1
+        ));
+        // Genuine stall: after grace window (>= 4.0s) AND >= 3.5s without a frame while foreground -> fires!
+        let stall_at = 24_730 + CAPTURE_STALL_GRACE_MS + 100; // 28_830 ms (3.83s since last_rx=25_000)
+        assert!(should_trigger_capture_stall(
+            true,
+            true,
+            25_000,
+            24_730,
+            0,
+            stall_at.max(25_000 + CAPTURE_STALL_TIMEOUT_MS)
+        ));
+        // Cooldown prevents spamming resets on every tick; background focus suppresses stall kicks.
+        assert!(!should_trigger_capture_stall(true, true, 25_000, 24_730, 28_600, 30_000));
+        assert!(!should_trigger_capture_stall(true, false, 25_000, 24_730, 0, 40_000));
+    }
+
+    #[test]
+    fn fast_tv_archetype_prefilter_and_cached_tv_relock_range() {
+        use tv_target::{
+            aabb_plausible_for_companion, aabb_plausible_for_tv, cached_tv_within_range,
+            is_known_tv_model,
+        };
+
+        // Known TV model hash always passes pre-filter immediately.
+        assert!(is_known_tv_model(MODEL_JASON_LIVING_ROOM_TV));
+        assert!(!is_known_tv_model(0x1234_5678));
+        assert!(aabb_plausible_for_tv([0.0, 0.0, 0.0], [0.05, 0.05, 0.05], true));
+
+        // Realistic 55" TV AABB passes; bottles, flat rugs, and huge walls are rejected immediately
+        // before ever touching drawables or shaders!
+        assert!(aabb_plausible_for_tv([-0.62, -0.09, -0.38], [0.62, 0.09, 0.38], false));
+        assert!(!aabb_plausible_for_tv([-0.05, -0.05, -0.10], [0.05, 0.05, 0.10], false)); // bottle
+        assert!(!aabb_plausible_for_tv([-1.0, -0.8, 0.0], [1.0, 0.8, 0.04], false)); // rug
+        assert!(!aabb_plausible_for_tv([-5.0, -0.2, -1.5], [5.0, 0.2, 1.5], false)); // big wall
+
+        // Companion AABB filter rejects tiny lamp bulbs while accepting TV screen overlays.
+        assert!(!aabb_plausible_for_companion([-0.04, -0.04, -0.04], [0.04, 0.04, 0.04]));
+        assert!(aabb_plausible_for_companion([-0.60, -0.02, -0.34], [0.60, 0.02, 0.34]));
+
+        // O(1) cached TV re-lock accepts nearby TV (<= 18 m) and rejects far TV (> 18 m).
+        let tv = JASON_TV_WORLD_CENTER;
+        assert!(cached_tv_within_range(tv, Vec3::new(tv.x + 1.5, tv.y, tv.z), 18.0));
+        assert!(!cached_tv_within_range(tv, Vec3::new(tv.x + 25.0, tv.y, tv.z), 18.0));
+    }
+
+    #[test]
+    fn brightness_gamma_lut_and_pack_support_up_to_300_percent() {
+        use gpu_tex::build_brightness_lut;
+
+        // 100% is exact identity.
+        let lut100 = build_brightness_lut(100);
+        for i in 0..256 {
+            assert_eq!(lut100[i], i as u8);
+        }
+
+        // Default 140% & high 200%/300% preserve pure black (0), lift darks/midtones strongly,
+        // and stay strictly monotonic!
+        let lut140 = build_brightness_lut(140);
+        let lut200 = build_brightness_lut(200);
+        let lut300 = build_brightness_lut(300);
+        assert_eq!(lut140[0], 0);
+        assert_eq!(lut200[0], 0);
+        assert_eq!(lut300[0], 0);
+        assert!(lut140[64] > 95 && lut140[128] > 175, "140% must lift darks & midtones");
+        assert!(lut200[64] > lut140[64] && lut300[32] > lut200[32]);
+        for i in 1..256 {
+            assert!(lut140[i] >= lut140[i - 1]);
+            assert!(lut200[i] >= lut200[i - 1]);
+            assert!(lut300[i] >= lut300[i - 1]);
+        }
+
+        // Dimming (< 100%) scales cleanly down.
+        let lut50 = build_brightness_lut(50);
+        assert_eq!(lut50[200], 100);
+
+        // 9-bit BlitParams pack/unpack preserves full 50..=300% brightness range losslessly!
+        for br in [50u16, 100, 140, 200, 250, 300] {
+            let p = BlitParams {
+                aspect: AspectMode::Fill,
+                brightness_pct: br,
+                crt_scanlines: true,
+                src_bgra: true,
+            };
+            assert_eq!(BlitParams::unpack(p.pack()), p);
+        }
+    }
+
+    #[test]
+    fn pip_focus_zoom_expands_to_theater_and_skips_3d_prop_camera() {
+        use gpu_tex::{compute_pip_display_rect, PIP_FOCUS_ZOOM_RECT};
+
+        // Focus Mode uses PiP Theater Zoom whenever PiP is enabled, and 3D TV-prop camera when Off!
+        assert!(!focus_uses_pip_zoom(PipMode::Off));
+        assert!(focus_uses_pip_zoom(PipMode::TopRight));
+        assert!(focus_uses_pip_zoom(PipMode::BottomRight));
+        assert!(focus_uses_pip_zoom(PipMode::Cinema));
+
+        // PiP Off yields None at any zoom factor.
+        assert_eq!(compute_pip_display_rect(PipMode::Off, 0.0), None);
+        assert_eq!(compute_pip_display_rect(PipMode::Off, 1.0), None);
+
+        // TopRight smoothly interpolates from corner (496x279) -> centered 88% Theater (1696x954).
+        let corner = compute_pip_display_rect(PipMode::TopRight, 0.0).unwrap();
+        let mid = compute_pip_display_rect(PipMode::TopRight, 0.5).unwrap();
+        let full = compute_pip_display_rect(PipMode::TopRight, 1.0).unwrap();
+        assert_eq!(corner, PipMode::TopRight.rect().unwrap());
+        assert_eq!(full, PIP_FOCUS_ZOOM_RECT);
+        assert!(mid.width > corner.width && mid.width < full.width);
+        assert!(mid.x < corner.x && mid.x > full.x);
+        // Ease-out cubic starts at 0, ends at 1, and accelerates smoothly past linear at 0.5.
+        assert_eq!(ease_out_cubic(0.0), 0.0);
+        assert_eq!(ease_out_cubic(1.0), 1.0);
+        assert!(ease_out_cubic(0.5) > 0.8);
     }
 }

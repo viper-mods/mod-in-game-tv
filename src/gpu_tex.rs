@@ -20,6 +20,58 @@ use viper_rt::link::game_addr;
 
 /// Picture-in-Picture Scaleform image ID (high unique ID to avoid colliding with other mods).
 pub const TV_PIP_IMAGE_ID: u32 = 0x5456_0001;
+/// Dimmed theater backdrop shown behind the zoomed PiP screen when Focus Mode is active.
+pub const TV_PIP_BACKDROP_ID: u32 = 0x5456_0002;
+/// Centered 88.3% 16:9 theater viewport (1920x1080 UI coordinates) for PiP Focus / Emulator Zoom.
+pub const PIP_FOCUS_ZOOM_RECT: ImageRect = ImageRect {
+    x: 112.0,
+    y: 63.0,
+    width: 1696.0,
+    height: 954.0,
+};
+/// Full-viewport dimmed backdrop rect behind PiP Focus Zoom.
+pub const PIP_BACKDROP_RECT: ImageRect = ImageRect {
+    x: 0.0,
+    y: 0.0,
+    width: 1920.0,
+    height: 1080.0,
+};
+/// Smooth PiP Focus Zoom animation duration (ms).
+pub const PIP_ZOOM_ANIM_MS: u64 = 180;
+
+/// Cubic ease-out (`0..=1 -> 0..=1`) for smooth PiP zoom-in / shrink-back transitions.
+#[inline]
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    let inv = 1.0 - u;
+    1.0 - inv * inv * inv
+}
+
+/// Linearly interpolates between two `ImageRect`s.
+#[inline]
+pub fn lerp_image_rect(a: ImageRect, b: ImageRect, t: f32) -> ImageRect {
+    let u = t.clamp(0.0, 1.0);
+    ImageRect {
+        x: a.x + (b.x - a.x) * u,
+        y: a.y + (b.y - a.y) * u,
+        width: a.width + (b.width - a.width) * u,
+        height: a.height + (b.height - a.height) * u,
+    }
+}
+
+/// Computes the active PiP screen rect for `mode` given `zoom_t` (`0.0` = normal corner/cinema PiP,
+/// `1.0` = centered 88% Theater Zoom during Focus / Emulator Pass-Through Mode).
+pub fn compute_pip_display_rect(mode: PipMode, zoom_t: f32) -> Option<ImageRect> {
+    let base = mode.rect()?;
+    let u = zoom_t.clamp(0.0, 1.0);
+    if u <= 1e-4 {
+        Some(base)
+    } else if u >= 1.0 - 1e-4 {
+        Some(PIP_FOCUS_ZOOM_RECT)
+    } else {
+        Some(lerp_image_rect(base, PIP_FOCUS_ZOOM_RECT, u))
+    }
+}
 
 /// Resolution presets for the dynamic TV texture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,11 +236,61 @@ impl PipMode {
     }
 }
 
+/// Supported TV picture brightness percentage bounds and default (`140%` lifts ACES-tone-mapped
+/// reflective in-game TV glass so dark/midtone scenes look bright and vibrant out of the box).
+pub const BRIGHTNESS_MIN: u16 = 50;
+pub const BRIGHTNESS_MAX: u16 = 300;
+pub const BRIGHTNESS_DEFAULT: u16 = 140;
+
+/// Builds a 256-entry brightness & shadow/midtone gamma-lift lookup table for `brightness_pct`
+/// (`50..=300`).
+///
+/// - `100%`: exact identity (`lut[i] = i`).
+/// - `< 100%`: clean linear dimming.
+/// - `> 100%`: smooth `sqrt` shadow/midtone lift blended with linear gain so dark retro/emulator
+///   scenes stay crisp and vivid on reflective RAGE9 TV glass under ACES tone-mapping while
+///   keeping pure black (`0`) at `0` (no washed-out grey haze).
+pub fn build_brightness_lut(brightness_pct: u16) -> [u8; 256] {
+    let br = brightness_pct.clamp(BRIGHTNESS_MIN, BRIGHTNESS_MAX);
+    let mut lut = [0u8; 256];
+    if br == 100 {
+        let mut i = 0usize;
+        while i < 256 {
+            lut[i] = i as u8;
+            i += 1;
+        }
+        return lut;
+    }
+    if br < 100 {
+        let num = (br as u32 * 256) / 100;
+        let mut i = 0usize;
+        while i < 256 {
+            lut[i] = (((i as u32 * num) >> 8).min(255)) as u8;
+            i += 1;
+        }
+        return lut;
+    }
+    let gain = br as f32 / 100.0;
+    let lift = ((gain - 1.0) * 0.45).clamp(0.0, 0.72);
+    let inv_255 = 1.0f32 / 255.0;
+    lut[0] = 0;
+    let mut i = 1usize;
+    while i < 256 {
+        let t = (i as f32) * inv_255;
+        let sqrt_t = viper::glb::sqrt_f32(t);
+        let curved = t * (1.0 - lift) + sqrt_t * lift;
+        let v = (curved * gain * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+        lut[i] = v.min(255) as u8;
+        i += 1;
+    }
+    lut
+}
+
 /// Picture post-processing parameters applied during frame blit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlitParams {
     pub aspect: AspectMode,
-    /// Brightness percentage (`50..=150`, default `100`).
+    /// Brightness percentage (`50..=300`, default `140`).
     pub brightness_pct: u16,
     /// Subtle retro CRT scanlines (darkens odd rows by ~22%).
     pub crt_scanlines: bool,
@@ -200,7 +302,7 @@ impl Default for BlitParams {
     fn default() -> Self {
         Self {
             aspect: AspectMode::Fit,
-            brightness_pct: 100,
+            brightness_pct: BRIGHTNESS_DEFAULT,
             crt_scanlines: false,
             src_bgra: false,
         }
@@ -209,18 +311,18 @@ impl Default for BlitParams {
 
 impl BlitParams {
     /// Packs picture settings into a compact `u32` for lock-free atomic handoff to the background
-    /// capture thread (so resize + BGRA->RGBA + brightness + CRT scanlines run completely off GTA
-    /// VI's main thread!).
+    /// capture thread (so resize + BGRA->RGBA + brightness LUT + CRT scanlines run completely off
+    /// GTA VI's main thread!). Uses 9 bits (`0..511`) for `brightness_pct` (`50..=300`).
     pub const fn pack(self) -> u32 {
         let aspect = match self.aspect {
             AspectMode::Fit => 0u32,
             AspectMode::Fill => 1u32,
             AspectMode::Stretch => 2u32,
         };
-        let br = (self.brightness_pct as u32) & 0xFF;
+        let br = (self.brightness_pct as u32) & 0x1FF;
         let crt = if self.crt_scanlines { 1u32 } else { 0u32 };
         let bgra = if self.src_bgra { 1u32 } else { 0u32 };
-        aspect | (br << 4) | (crt << 12) | (bgra << 13)
+        aspect | (br << 4) | (crt << 13) | (bgra << 14)
     }
 
     pub const fn unpack(v: u32) -> Self {
@@ -229,16 +331,16 @@ impl BlitParams {
             2 => AspectMode::Stretch,
             _ => AspectMode::Fit,
         };
-        let raw_br = ((v >> 4) & 0xFF) as u16;
-        let brightness_pct = if raw_br < 50 {
-            50
-        } else if raw_br > 150 {
-            150
+        let raw_br = ((v >> 4) & 0x1FF) as u16;
+        let brightness_pct = if raw_br < BRIGHTNESS_MIN {
+            BRIGHTNESS_MIN
+        } else if raw_br > BRIGHTNESS_MAX {
+            BRIGHTNESS_MAX
         } else {
             raw_br
         };
-        let crt_scanlines = ((v >> 12) & 1) != 0;
-        let src_bgra = ((v >> 13) & 1) != 0;
+        let crt_scanlines = ((v >> 13) & 1) != 0;
+        let src_bgra = ((v >> 14) & 1) != 0;
         Self {
             aspect,
             brightness_pct,
@@ -331,8 +433,20 @@ pub fn blit_frame_rgba(
 
     let (dx0, dy0, dw, dh, sx0, sy0, sw, sh) =
         compute_aspect_rects(src_w, src_h, dst_w, dst_h, params.aspect);
-    let br_num = (params.brightness_pct.clamp(50, 150) as u32 * 256) / 100;
-    let identity_scale = br_num == 256 && !params.crt_scanlines;
+    let br_clamped = params.brightness_pct.clamp(BRIGHTNESS_MIN, BRIGHTNESS_MAX);
+    let identity_scale = br_clamped == 100 && !params.crt_scanlines;
+    let lut = build_brightness_lut(br_clamped);
+    let odd_lut = if params.crt_scanlines {
+        let mut o = [0u8; 256];
+        let mut i = 0usize;
+        while i < 256 {
+            o[i] = ((lut[i] as u32 * 198) >> 8) as u8;
+            i += 1;
+        }
+        o
+    } else {
+        lut
+    };
 
     // Clear letterbox / pillarbox margins to opaque black.
     if dy0 > 0 || dy0 + dh < dst_h || dx0 > 0 || dx0 + dw < dst_w {
@@ -393,13 +507,14 @@ pub fn blit_frame_rgba(
         let dy = (dy0 as usize) + (y as usize);
         let d_row = &mut dst[dy * dst_pitch + (dx0 as usize) * 4..];
 
-        let row_mul = if params.crt_scanlines && (dy & 1) == 1 {
-            (br_num * 198) >> 8
+        let use_identity = br_clamped == 100 && !(params.crt_scanlines && (dy & 1) == 1);
+        let row_lut = if params.crt_scanlines && (dy & 1) == 1 {
+            &odd_lut
         } else {
-            br_num
+            &lut
         };
 
-        if row_mul == 256 {
+        if use_identity {
             if params.src_bgra {
                 for (i, &so) in x_map.iter().enumerate() {
                     let di = i * 4;
@@ -420,17 +535,17 @@ pub fn blit_frame_rgba(
         } else if params.src_bgra {
             for (i, &so) in x_map.iter().enumerate() {
                 let di = i * 4;
-                d_row[di] = (((s_row[so + 2] as u32 * row_mul) >> 8).min(255)) as u8;
-                d_row[di + 1] = (((s_row[so + 1] as u32 * row_mul) >> 8).min(255)) as u8;
-                d_row[di + 2] = (((s_row[so] as u32 * row_mul) >> 8).min(255)) as u8;
+                d_row[di] = row_lut[s_row[so + 2] as usize];
+                d_row[di + 1] = row_lut[s_row[so + 1] as usize];
+                d_row[di + 2] = row_lut[s_row[so] as usize];
                 d_row[di + 3] = 255;
             }
         } else {
             for (i, &so) in x_map.iter().enumerate() {
                 let di = i * 4;
-                d_row[di] = (((s_row[so] as u32 * row_mul) >> 8).min(255)) as u8;
-                d_row[di + 1] = (((s_row[so + 1] as u32 * row_mul) >> 8).min(255)) as u8;
-                d_row[di + 2] = (((s_row[so + 2] as u32 * row_mul) >> 8).min(255)) as u8;
+                d_row[di] = row_lut[s_row[so] as usize];
+                d_row[di + 1] = row_lut[s_row[so + 1] as usize];
+                d_row[di + 2] = row_lut[s_row[so + 2] as usize];
                 d_row[di + 3] = 255;
             }
         }
@@ -451,6 +566,8 @@ pub struct TvGpuSurface {
     pip_rt: Option<RuntimeTexture>,
     pip_orig_tex: Option<(TextureDict, usize)>,
     pip_shown: bool,
+    pip_backdrop_rt: Option<RuntimeTexture>,
+    pip_backdrop_shown: bool,
 }
 
 impl TvGpuSurface {
@@ -466,6 +583,8 @@ impl TvGpuSurface {
             pip_rt: None,
             pip_orig_tex: None,
             pip_shown: false,
+            pip_backdrop_rt: None,
+            pip_backdrop_shown: false,
         }
     }
 
@@ -725,12 +844,56 @@ impl TvGpuSurface {
         true
     }
 
-    /// Updates the Scaleform Picture-in-Picture overlay to display the current live `front_image`.
-    pub fn sync_pip(&mut self, g: &Game<'_>, mode: PipMode, active: bool) -> Result<()> {
-        let Some(rect) = mode.rect().filter(|_| active && self.is_ready()) else {
+    /// Updates the Scaleform Picture-in-Picture overlay to display the current live `front_image`,
+    /// smoothly zooming to the centered 88% Theater viewport (`zoom_t: 0.0..=1.0`) with a dimmed
+    /// backdrop when Focus / Emulator Pass-Through Mode is active!
+    pub fn sync_pip(&mut self, g: &Game<'_>, mode: PipMode, active: bool, zoom_t: f32) -> Result<()> {
+        let Some(rect) = compute_pip_display_rect(mode, zoom_t).filter(|_| active && self.is_ready())
+        else {
             self.hide_pip(g);
             return Ok(());
         };
+
+        // 1. Optional dimmed theater backdrop layered BEHIND the zoomed PiP screen.
+        let want_backdrop = zoom_t > 0.05;
+        if want_backdrop {
+            if self.pip_backdrop_rt.is_none() {
+                let mut dim = vec![0u8; 4 * 4 * 4];
+                for px in dim.chunks_exact_mut(4) {
+                    px[0] = 6;
+                    px[1] = 8;
+                    px[2] = 12;
+                    px[3] = 212;
+                }
+                if let Ok(rt) = g.create_texture("viper_in_game_tv_pip_bg", 4, 4, &dim) {
+                    self.pip_backdrop_rt = Some(rt);
+                }
+            }
+            if let Some(bg_rt) = self.pip_backdrop_rt {
+                if bg_rt.is_ready(g) {
+                    if let Some(bg_dict) = bg_rt.dict(g) {
+                        let bg_ptr = engine::txd_dict(bg_dict.slot());
+                        if plausible(bg_ptr) {
+                            let bg_entries = unsafe { engine::txd_entries(bg_ptr) };
+                            if let Some(&(bg_hash, _)) = bg_entries.first() {
+                                let _ = g.show_image(
+                                    TV_PIP_BACKDROP_ID,
+                                    bg_dict,
+                                    bg_hash,
+                                    PIP_BACKDROP_RECT,
+                                );
+                                self.pip_backdrop_shown = true;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if self.pip_backdrop_shown {
+            g.hide_image(TV_PIP_BACKDROP_ID);
+            self.pip_backdrop_shown = false;
+        }
+
+        // 2. Live PiP video surface (pushed AFTER backdrop so it always draws on top!).
         if self.pip_rt.is_none() {
             let seed = vec![0u8; 4 * 4 * 4];
             if let Ok(rt) = g.create_texture("viper_in_game_tv_pip", 4, 4, &seed) {
@@ -758,13 +921,8 @@ impl TvGpuSurface {
         if self.pip_orig_tex.is_none() {
             self.pip_orig_tex = Some((dict, prev));
         }
-        if !self.pip_shown {
-            let _ = g.show_image(TV_PIP_IMAGE_ID, dict, tex_hash, rect);
-            self.pip_shown = true;
-        } else {
-            // Re-issue show_image if rect changed.
-            let _ = g.show_image(TV_PIP_IMAGE_ID, dict, tex_hash, rect);
-        }
+        let _ = g.show_image(TV_PIP_IMAGE_ID, dict, tex_hash, rect);
+        self.pip_shown = true;
         Ok(())
     }
 
@@ -772,6 +930,10 @@ impl TvGpuSurface {
         if self.pip_shown {
             g.hide_image(TV_PIP_IMAGE_ID);
             self.pip_shown = false;
+        }
+        if self.pip_backdrop_shown {
+            g.hide_image(TV_PIP_BACKDROP_ID);
+            self.pip_backdrop_shown = false;
         }
         if let Some((dict, orig)) = self.pip_orig_tex.take() {
             let d_ptr = engine::txd_dict(dict.slot());
@@ -785,6 +947,9 @@ impl TvGpuSurface {
         self.hide_pip(g);
         if let Some(rt) = self.pip_rt.take() {
             rt.release(g);
+        }
+        if let Some(bg) = self.pip_backdrop_rt.take() {
+            bg.release(g);
         }
         self.release_images();
     }

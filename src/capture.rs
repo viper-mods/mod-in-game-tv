@@ -529,6 +529,39 @@ pub const fn desktop_visibility_hits_enough(hits: u8) -> bool {
     hits >= 2
 }
 
+/// Grace window after starting/resuming capture (TV Power ON, Idle->Active wake, or Alt-Tab back)
+/// during which stall detection never fires while the capture worker warms up its first frames.
+pub const CAPTURE_STALL_GRACE_MS: u64 = 4000;
+/// Genuine capture stall threshold while actively capturing in the foreground.
+pub const CAPTURE_STALL_TIMEOUT_MS: u64 = 3500;
+/// Minimum cooldown between consecutive capture-surface reset kicks.
+pub const CAPTURE_STALL_KICK_COOLDOWN_MS: u64 = 4000;
+
+/// Pure capture-stall decision helper (host unit-testable).
+///
+/// Prevents false `capture stall (7875ms since frame)` resets when toggling TV Power OFF -> ON,
+/// waking from `> 18 m` idle sleep, switching windows, or returning from Alt-Tab!
+pub fn should_trigger_capture_stall(
+    is_capturing: bool,
+    is_foreground: bool,
+    last_rx_ms: u64,
+    capture_resumed_ms: u64,
+    last_kick_ms: u64,
+    now_ms: u64,
+) -> bool {
+    if !is_capturing || !is_foreground {
+        return false;
+    }
+    if now_ms.saturating_sub(capture_resumed_ms) < CAPTURE_STALL_GRACE_MS {
+        return false;
+    }
+    if last_kick_ms != 0 && now_ms.saturating_sub(last_kick_ms) < CAPTURE_STALL_KICK_COOLDOWN_MS {
+        return false;
+    }
+    let ref_ms = last_rx_ms.max(capture_resumed_ms);
+    ref_ms != 0 && now_ms.saturating_sub(ref_ms) >= CAPTURE_STALL_TIMEOUT_MS
+}
+
 /// Holds the last good captured frame indefinitely across Alt-Tab / DWM / hardware-emulator
 /// black-frame glitches — NEVER times out to overwrite a live emulator with solid black!
 /// Periodically requests a GDI surface rebuild so stale surfaces self-heal automatically.
@@ -984,6 +1017,7 @@ mod win_impl {
         shared: Option<Arc<SharedState>>,
         thread: Handle,
         active_title: String,
+        desired_blit_params: BlitParams,
     }
 
     // SAFETY: only accessed from the game thread via `&mut self`.
@@ -995,6 +1029,10 @@ mod win_impl {
                 shared: None,
                 thread: core::ptr::null_mut(),
                 active_title: String::new(),
+                desired_blit_params: BlitParams {
+                    src_bgra: true,
+                    ..BlitParams::default()
+                },
             }
         }
 
@@ -1017,13 +1055,7 @@ mod win_impl {
                 target_w: AtomicU32::new(960),
                 target_h: AtomicU32::new(540),
                 target_fps: AtomicU32::new(30),
-                blit_params_packed: AtomicU32::new(
-                    BlitParams {
-                        src_bgra: true,
-                        ..BlitParams::default()
-                    }
-                    .pack(),
-                ),
+                blit_params_packed: AtomicU32::new(self.desired_blit_params.pack()),
                 target_alive: AtomicBool::new(false),
                 seq: AtomicU64::new(0),
                 black_held: AtomicU64::new(0),
@@ -1138,6 +1170,7 @@ mod win_impl {
 
         pub fn update_blit_params(&mut self, mut params: BlitParams) {
             params.src_bgra = true;
+            self.desired_blit_params = params;
             if let Some(s) = self.shared.as_ref() {
                 s.blit_params_packed.store(params.pack(), Ordering::Release);
             }
