@@ -338,6 +338,52 @@ struct SavedSlot {
     bound_view: usize,
 }
 
+/// Live integrity state of an [`ActiveTvBinding`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingHealth {
+    /// Entity, companion, and every bound shader sampler slot still point to our live view.
+    Intact,
+    /// Entity and shaders are still valid, but GTA VI (e.g. TV script, streaming, or Alt-Tab
+    /// graphics reset) overwrote at least one bound shader slot — immediate re-assert fixes it!
+    SlotsOverwritten,
+    /// Main TV prop or its `T10` emissive screen companion streamed out / recreated — re-scan & re-bind.
+    NeedsRebind,
+}
+
+/// Pure decision helper: returns `true` when `auto_lock` should re-bind `best` over `cur`
+/// (including same-entity upgrades when a `T10` emissive screen companion streams in or respawns
+/// after initial load or game TV power toggling, or when bound slots were lost/invalidated).
+#[allow(clippy::too_many_arguments)]
+pub fn should_upgrade_or_rebind_tv(
+    cur_entity: usize,
+    cur_sg: usize,
+    cur_confirmed: bool,
+    cur_score: f32,
+    cur_companion: Option<(usize, usize)>,
+    cur_companion_slots: usize,
+    cur_health: BindingHealth,
+    best_entity: usize,
+    best_sg: usize,
+    best_confirmed: bool,
+    best_score: f32,
+    best_companion: Option<(usize, usize)>,
+) -> bool {
+    if cur_health == BindingHealth::NeedsRebind {
+        return true;
+    }
+    if cur_entity == best_entity && cur_sg == best_sg {
+        // Same TV prop: re-bind if a `T10` emissive screen companion just streamed in or changed
+        // (e.g. initial interior load race or GTA VI toggling the TV's emissive screen entity).
+        if let Some(best_comp) = best_companion {
+            if cur_companion_slots == 0 || cur_companion != Some(best_comp) {
+                return true;
+            }
+        }
+        return false;
+    }
+    (best_confirmed && !cur_confirmed) || (best_score > cur_score + 40.0)
+}
+
 /// Active shader texture binding on one in-world TV prop (+ optional co-located `T10` emissive
 /// screen companion), with strict per-frame liveness validation and full vanilla restoration.
 pub struct ActiveTvBinding {
@@ -418,10 +464,37 @@ impl ActiveTvBinding {
         self.companion_slots
     }
 
-    /// Updates all bound slots to point at the newly flipped front `sga_image`'s view.
-    /// Strictly validates every entity/drawable/shader before touching memory.
-    /// Returns `false` if the main TV prop streamed out or is no longer alive.
-    pub fn update_image(&mut self, sga_image: usize) -> bool {
+    /// Inspects every saved shader slot (main TV + `T10` companion) to detect both entity/companion
+    /// stream-out and GTA VI script / Alt-Tab shader-slot overwrites.
+    pub fn check_health(&self) -> BindingHealth {
+        if !self.still_alive() || self.saved.is_empty() {
+            return BindingHealth::NeedsRebind;
+        }
+        let mut overwritten = false;
+        for s in &self.saved {
+            if !slot_still_valid(s) {
+                return BindingHealth::NeedsRebind;
+            }
+            let Some(data) = (unsafe { rd::<usize>(s.shader + nm::SHADER_DATA) }) else {
+                return BindingHealth::NeedsRebind;
+            };
+            let cur = instance_get_texture_view(data, s.slot);
+            if cur != s.bound_view {
+                overwritten = true;
+            }
+        }
+        if overwritten {
+            BindingHealth::SlotsOverwritten
+        } else {
+            BindingHealth::Intact
+        }
+    }
+
+    /// Updates all bound slots to point at `sga_image`'s view, automatically healing any shader
+    /// slot overwritten by GTA VI (or force-reasserting every slot when `force_reassert` is true,
+    /// e.g. immediately after Alt-Tab focus regain or initial post-bind settle).
+    /// Returns `false` if the TV prop or a bound companion streamed out / needs full re-bind.
+    pub fn update_image_ex(&mut self, sga_image: usize, force_reassert: bool) -> bool {
         let Some(view) = image_view(sga_image) else {
             return false;
         };
@@ -430,18 +503,39 @@ impl ActiveTvBinding {
             self.release_held_refs_only();
             return false;
         }
-        if view == self.last_view {
-            return true;
-        }
+        let view_changed = view != self.last_view;
+        let mut any_invalid = false;
         for s in &mut self.saved {
             if !slot_still_valid(s) {
+                any_invalid = true;
                 continue;
             }
-            shader_set_texture_by_slot(s.shader, s.slot, 0, view, 0);
-            s.bound_view = view;
+            let needs_write = if force_reassert || view_changed {
+                true
+            } else {
+                let cur = unsafe { rd::<usize>(s.shader + nm::SHADER_DATA) }
+                    .map(|data| instance_get_texture_view(data, s.slot))
+                    .unwrap_or(0);
+                cur != view
+            };
+            if needs_write {
+                shader_set_texture_by_slot(s.shader, s.slot, 0, view, 0);
+                s.bound_view = view;
+            }
         }
         self.last_view = view;
+        if any_invalid {
+            self.restore();
+            return false;
+        }
         true
+    }
+
+    /// Updates all bound slots to point at the newly flipped front `sga_image`'s view.
+    /// Strictly validates every entity/drawable/shader before touching memory.
+    /// Returns `false` if the main TV prop streamed out or is no longer alive.
+    pub fn update_image(&mut self, sga_image: usize) -> bool {
+        self.update_image_ex(sga_image, false)
     }
 
     /// Returns whether the locked TV entity, drawable, and shader group are still live and unchanged.

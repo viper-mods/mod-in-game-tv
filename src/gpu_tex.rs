@@ -453,7 +453,15 @@ impl TvGpuSurface {
         if self.is_ready() && self.width == w && self.height == h {
             return true;
         }
+        self.recreate(res)
+    }
+
+    /// Force-recreates the double-buffered native `SgaImage` ring at `res` (used on resolution
+    /// change or if D3D12/Vodka map/shadow state becomes stale after an Alt-Tab display reset).
+    pub fn recreate(&mut self, res: Resolution) -> bool {
+        let (w, h) = res.dims();
         self.release_images();
+        self.uploads = 0;
 
         type FnDescInit = unsafe extern "C" fn(*mut u8, u8, u16, u16, u8, u8, u8, u16, u8) -> bool;
         type FnImgCreate = unsafe extern "C" fn(
@@ -530,38 +538,32 @@ impl TvGpuSurface {
         }
     }
 
-    /// Uploads a frame into the back `SgaImage` via `SGA_IMAGE_MAP` / `SGA_IMAGE_UNMAP` and
-    /// flips `front`. Returns `true` if a new front image is ready to bind.
-    pub fn upload_frame(
-        &mut self,
+    /// Uploads a frame into a single `SgaImage` via `SGA_IMAGE_MAP` / `SGA_IMAGE_UNMAP`.
+    fn upload_into_image(
+        &self,
+        target_img: usize,
         src: &[u8],
         src_w: u32,
         src_h: u32,
         src_stride: usize,
         params: BlitParams,
-    ) -> bool {
-        if !self.is_ready() {
-            return false;
-        }
-        let back_idx = self.front ^ 1;
-        let back_img = self.imgs[back_idx];
-        let d3d = if is_readable(back_img, 0x28) {
-            unsafe { core::ptr::read_unaligned((back_img + 0x20) as *const usize) }
+    ) -> Option<usize> {
+        let d3d = if is_readable(target_img, 0x28) {
+            unsafe { core::ptr::read_unaligned((target_img + 0x20) as *const usize) }
         } else {
             0
         };
         if !plausible(d3d) {
-            return false;
+            return None;
         }
-
         unsafe {
             let sga_map: unsafe extern "C" fn(*mut SgaMapContext) -> bool =
                 core::mem::transmute(game_addr(g::SGA_IMAGE_MAP.rva));
             let sga_unmap: unsafe extern "C" fn(*mut SgaMapContext) =
                 core::mem::transmute(game_addr(g::SGA_IMAGE_UNMAP.rva));
-            let mut ctx = SgaMapContext::for_write(back_img);
+            let mut ctx = SgaMapContext::for_write(target_img);
             if !sga_map(&mut ctx) {
-                return false;
+                return None;
             }
             let mp = ctx.mapped_ptr as usize;
             let pitch = ctx.row_pitch as usize;
@@ -582,24 +584,48 @@ impl TvGpuSurface {
                 );
             }
             sga_unmap(&mut ctx);
-            if ok {
-                self.front = back_idx;
-                self.uploads = self.uploads.wrapping_add(1);
-                if self.uploads == 1 {
-                    viper::log!(
-                        "in-game-tv: first GPU frame uploaded ({}x{} <- {}x{}, pitch={}, img={back_img:#x})",
-                        self.width,
-                        self.height,
-                        src_w,
-                        src_h,
-                        pitch
-                    );
-                }
-                true
-            } else {
-                false
-            }
+            ok.then_some(pitch)
         }
+    }
+
+    /// Uploads a frame into the back `SgaImage` via `SGA_IMAGE_MAP` / `SGA_IMAGE_UNMAP` and
+    /// flips `front`. On the very first upload after allocation/recreation, seeds BOTH images in
+    /// the double-buffer ring so neither slot can ever show uninitialized black GPU memory.
+    pub fn upload_frame(
+        &mut self,
+        src: &[u8],
+        src_w: u32,
+        src_h: u32,
+        src_stride: usize,
+        params: BlitParams,
+    ) -> bool {
+        if !self.is_ready() {
+            return false;
+        }
+        let back_idx = self.front ^ 1;
+        let back_img = self.imgs[back_idx];
+        let Some(pitch) = self.upload_into_image(back_img, src, src_w, src_h, src_stride, params)
+        else {
+            return false;
+        };
+        if self.uploads == 0 {
+            // Seed the other ring slot too so initial binding never shows an unmapped black SRV.
+            let other_img = self.imgs[self.front];
+            let _ = self.upload_into_image(other_img, src, src_w, src_h, src_stride, params);
+        }
+        self.front = back_idx;
+        self.uploads = self.uploads.wrapping_add(1);
+        if self.uploads == 1 {
+            viper::log!(
+                "in-game-tv: first GPU frame uploaded ({}x{} <- {}x{}, pitch={}, img={back_img:#x})",
+                self.width,
+                self.height,
+                src_w,
+                src_h,
+                pitch
+            );
+        }
+        true
     }
 
     /// Updates the Scaleform Picture-in-Picture overlay to display the current live `front_image`.
