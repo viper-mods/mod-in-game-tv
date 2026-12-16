@@ -44,9 +44,9 @@ use gpu_tex::{
 };
 use media::{MediaKind, MediaLibrary};
 use tv_target::{
-    candidate_still_alive, compute_focus_camera_with_clearance, desired_focus_distance,
-    effective_front_normal, find_companion_for_tv, is_raycast_occluded, project_tv_front_screen,
-    scan_nearby_tvs, should_upgrade_or_rebind_tv, stabilize_projected_rect,
+    compute_focus_camera_with_clearance, desired_focus_distance, find_companion_for_tv,
+    is_raycast_occluded, project_tv_front_screen_sized, resolve_tv_front_normal, scan_nearby_tvs,
+    should_blank_back_of_tv, should_upgrade_or_rebind_tv, stabilize_projected_rect,
     try_revalidate_cached_tv, tv_front_bezel_corners, ActiveTvBinding, BindingHealth,
     FocusClearance, SafehouseSpot, ShaderTarget, TvCandidate, TvRenderMode, FOCUS_WALL_MARGIN_M,
     POOL_BUILDING, SAFEHOUSE_SPOTS,
@@ -88,6 +88,36 @@ const FOCUS_OFF_MSG: &str = "Focus / Emulator Pass-Through OFF";
 #[inline]
 pub const fn focus_uses_pip_zoom(mode: PipMode) -> bool {
     !matches!(mode, PipMode::Off)
+}
+
+/// Pure decision helper: the post-TAA Crisp Screen overlay is NEVER allowed to float over the
+/// 3rd-person HUD while walking around — it activates ONLY when the user explicitly selected
+/// [`TvRenderMode::FocusCrisp`], Focus Mode is active, PiP is off, AND the Focus Camera has
+/// finished gliding (`focus_cam_settled == true`) so the screen stays rock-solid pixel-locked!
+#[inline]
+pub const fn should_show_focus_crisp_overlay(
+    render_mode: TvRenderMode,
+    focus_mode: bool,
+    pip_active: bool,
+    focus_cam_settled: bool,
+) -> bool {
+    matches!(render_mode, TvRenderMode::FocusCrisp)
+        && focus_mode
+        && !pip_active
+        && focus_cam_settled
+}
+
+#[cfg(not(test))]
+fn current_ui_stage_size() -> (f32, f32) {
+    // SAFETY: called inside VIper's home-thread tick hook.
+    unsafe { viper_rt::ui::ui_size() }
+        .filter(|&(w, h)| w.is_finite() && h.is_finite() && w >= 320.0 && h >= 240.0)
+        .unwrap_or((1920.0, 1080.0))
+}
+
+#[cfg(test)]
+fn current_ui_stage_size() -> (f32, f32) {
+    (1920.0, 1080.0)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -496,6 +526,7 @@ impl TvSource {
 pub struct TvConfig {
     pub auto_power_on: bool,
     pub render_mode: TvRenderMode,
+    pub hide_back_of_tv: bool,
     pub source: TvSource,
     pub channel: BroadcastChannel,
     pub window_filter: String,
@@ -515,7 +546,8 @@ impl Default for TvConfig {
     fn default() -> Self {
         Self {
             auto_power_on: false,
-            render_mode: TvRenderMode::CrispScreen,
+            render_mode: TvRenderMode::WorldShader,
+            hide_back_of_tv: true,
             source: TvSource::Channel,
             channel: BroadcastChannel::Synthwave,
             window_filter: String::new(),
@@ -542,6 +574,9 @@ impl TvConfig {
         }
         if let Some(v) = s.get("render_mode") {
             c.render_mode = TvRenderMode::parse(&v);
+        }
+        if let Some(v) = s.get_bool("hide_back_of_tv") {
+            c.hide_back_of_tv = v;
         }
         if let Some(v) = s.get("source") {
             c.source = TvSource::parse(&v);
@@ -589,6 +624,7 @@ impl TvConfig {
         let s = g.settings();
         let _ = s.set("auto_power_on", self.auto_power_on);
         let _ = s.set("render_mode", self.render_mode.key());
+        let _ = s.set("hide_back_of_tv", self.hide_back_of_tv);
         let _ = s.set("source", self.source.key());
         let _ = s.set("channel", self.channel.key());
         let _ = s.set("window_filter", &self.window_filter);
@@ -622,9 +658,10 @@ struct TvState {
     tv_power: bool,
     surface: TvGpuSurface,
     binding: Option<ActiveTvBinding>,
-    /// Locked TV prop used in `TvRenderMode::CrispScreen` (projects post-TAA front screen onto
-    /// the TV's 3D bezel without mutating any PBR prop shaders!).
-    crisp_target: Option<TvCandidate>,
+    /// Authoritative room-facing horizontal front normal for the currently bound TV prop
+    /// (resolved once on lock via canonical `-basis[1]` + `T10` offset + raycast room clearance
+    /// + `focus_flip_side`), used by Front-Only Back-of-TV Gating and `FocusCrisp`!
+    resolved_front_normal: Vec3,
     world_screen_rect: Option<ImageRect>,
     world_occluded: bool,
     last_occlusion_check_ms: u64,
@@ -688,7 +725,7 @@ impl TvState {
             tv_power,
             surface: TvGpuSurface::new(),
             binding: None,
-            crisp_target: None,
+            resolved_front_normal: Vec3::new(0.0, 1.0, 0.0),
             world_screen_rect: None,
             world_occluded: false,
             last_occlusion_check_ms: 0,
@@ -797,33 +834,39 @@ impl TvState {
     }
 
     fn locked_tv_candidate(&self) -> Option<&TvCandidate> {
-        self.binding
-            .as_ref()
-            .map(|b| &b.candidate)
-            .or(self.crisp_target.as_ref())
+        self.binding.as_ref().map(|b| &b.candidate)
     }
 
     fn has_locked_tv(&self) -> bool {
-        self.locked_tv_candidate().is_some()
+        self.binding.is_some()
+    }
+
+    fn refresh_resolved_front_normal(&mut self, g: &Game<'_>) {
+        let Some(cand) = self.binding.as_ref().map(|b| b.candidate.clone()) else {
+            return;
+        };
+        let ppos = g.player().ok().and_then(|p| p.position().ok());
+        let clearance = Self::probe_focus_clearance(g, &cand);
+        self.resolved_front_normal = resolve_tv_front_normal(
+            cand.screen_normal,
+            cand.has_canonical_front,
+            self.focus_flip_side,
+            cand.world_center,
+            ppos,
+            clearance,
+        );
     }
 
     fn set_render_mode(&mut self, g: &Game<'_>, mode: TvRenderMode) {
         if self.cfg.render_mode == mode {
             return;
         }
-        let prev_cand = self.locked_tv_candidate().cloned();
         self.cfg.render_mode = mode;
         self.cfg.save_to_settings(g);
         self.surface.hide_world_screen(g);
         self.world_screen_rect = None;
-        self.crisp_target = None;
-        self.restore_tv();
-        self.last_logged_bind_sig = (0, 0, 0);
-        if self.tv_power {
-            if let Some(c) = prev_cand {
-                let _ = self.bind_candidate(g, c);
-            }
-        }
+        self.world_occluded = false;
+        self.last_occlusion_check_ms = 0;
     }
 
     /// Attempts an O(1) `< 0.2 ms` re-lock onto the last validated TV entity without scanning any
@@ -879,8 +922,8 @@ impl TvState {
             self.capture_was_active = false;
             self.last_capture_rx_ms = 0;
             self.capture_resumed_ms = 0;
-            self.crisp_target = None;
             self.world_screen_rect = None;
+            self.world_occluded = false;
             self.exit_focus(g);
             self.capturer.stop();
             self.restore_tv();
@@ -970,43 +1013,10 @@ impl TvState {
             return false;
         }
         self.restore_tv();
-
-        // Default `CrispScreen` mode: lock onto the TV prop's 3D bezel geometry WITHOUT modifying
-        // any PBR prop shaders -> zero TAA ghosting, full vivid brightness, front-only, works even
-        // while the vanilla in-game TV is turned OFF!
-        if self.cfg.render_mode == TvRenderMode::CrispScreen {
-            let bind_sig = (cand.model_hash, 0xC001, 0);
-            if should_log_binding_change(self.last_logged_bind_sig, bind_sig) {
-                self.last_logged_bind_sig = bind_sig;
-                viper::log!(
-                    "in-game-tv: locked onto {} [Crisp Front Screen — zero TAA ghosting] (pool=T{}, model={:#x}, dist={:.2}m, wc=({:.2},{:.2},{:.2}), wex=({:.2}x{:.2}x{:.2}m), score={:.1})",
-                    cand.short_label(),
-                    cand.pool_type,
-                    cand.model_hash,
-                    cand.distance,
-                    cand.world_center.x,
-                    cand.world_center.y,
-                    cand.world_center.z,
-                    cand.world_extents[0],
-                    cand.world_extents[1],
-                    cand.world_extents[2],
-                    cand.score
-                );
-            }
-            self.focus_flip_side = Self::saved_flip_side(g, cand.model_hash);
-            self.cached_tv = Some(cand.clone());
-            self.crisp_target = Some(cand);
-            self.world_screen_rect = None;
-            self.world_occluded = false;
-            self.last_occlusion_check_ms = 0;
-            self.picture_dirty = true;
-            self.last_frame_ms = 0;
-            return true;
-        }
-
         self.surface.hide_world_screen(g);
-        self.crisp_target = None;
         self.world_screen_rect = None;
+        self.world_occluded = false;
+        self.last_occlusion_check_ms = 0;
         let mut target = Self::saved_shader_target(g, cand.model_hash);
         if let ShaderTarget::Single(idx) = target {
             if idx >= cand.shader_count {
@@ -1015,7 +1025,26 @@ impl TvState {
         }
         let cand_model = cand.model_hash;
         let cand_label = cand.short_label();
-        if let Some(b) = ActiveTvBinding::bind(cand, target, img) {
+        if let Some(mut b) = ActiveTvBinding::bind(cand, target, img) {
+            let flip = Self::saved_flip_side(g, b.candidate.model_hash);
+            self.focus_flip_side = flip;
+            let ppos = g.player().ok().and_then(|p| p.position().ok());
+            let clearance = Self::probe_focus_clearance(g, &b.candidate);
+            let front_n = resolve_tv_front_normal(
+                b.candidate.screen_normal,
+                b.candidate.has_canonical_front,
+                flip,
+                b.candidate.world_center,
+                ppos,
+                clearance,
+            );
+            self.resolved_front_normal = front_n;
+            if self.cfg.hide_back_of_tv {
+                let cam_pos = g.rendered_camera().position;
+                if should_blank_back_of_tv(cam_pos, b.candidate.world_center, front_n, false) {
+                    let _ = b.set_backface_blanked(true, img);
+                }
+            }
             let bind_sig = (
                 b.candidate.model_hash,
                 b.bound_slot_count(),
@@ -1024,7 +1053,7 @@ impl TvState {
             if should_log_binding_change(self.last_logged_bind_sig, bind_sig) {
                 self.last_logged_bind_sig = bind_sig;
                 viper::log!(
-                    "in-game-tv: locked onto {} (pool=T{}, model={:#x}, dist={:.2}m, wc=({:.2},{:.2},{:.2}), wex=({:.2}x{:.2}x{:.2}m), score={:.1}, shaders={}, slots_bound={}, companion_slots={})",
+                    "in-game-tv: locked onto {} (pool=T{}, model={:#x}, dist={:.2}m, wc=({:.2},{:.2},{:.2}), wex=({:.2}x{:.2}x{:.2}m), front_n=({:.2},{:.2}), score={:.1}, shaders={}, slots_bound={}, companion_slots={})",
                     b.candidate.short_label(),
                     b.candidate.pool_type,
                     b.candidate.model_hash,
@@ -1035,6 +1064,8 @@ impl TvState {
                     b.candidate.world_extents[0],
                     b.candidate.world_extents[1],
                     b.candidate.world_extents[2],
+                    front_n.x,
+                    front_n.y,
                     b.candidate.score,
                     b.candidate.shader_count,
                     b.bound_slot_count(),
@@ -1043,7 +1074,6 @@ impl TvState {
                 viper::log!("in-game-tv: shaders {}", b.describe_binding_shaders());
             }
             self.cached_tv = Some(b.candidate.clone());
-            self.focus_flip_side = Self::saved_flip_side(g, b.candidate.model_hash);
             self.binding = Some(b);
             self.picture_dirty = true;
             self.last_frame_ms = 0;
@@ -1131,15 +1161,6 @@ impl TvState {
                 best_comp,
             );
             if !should_rebind {
-                return false;
-            }
-        } else if let Some(cur) = self.crisp_target.as_ref() {
-            if cur.entity_ptr == best.entity_ptr && cur.shader_group == best.shader_group {
-                return false;
-            }
-            let upgrade = (best.is_confirmed_tv() && !cur.is_confirmed_tv())
-                || (best.score > cur.score + 40.0);
-            if !upgrade {
                 return false;
             }
         }
@@ -1458,6 +1479,7 @@ impl TvState {
         if mh != 0 {
             Self::save_flip_side(g, mh, flip);
         }
+        self.refresh_resolved_front_normal(g);
         if self.focus_mode {
             self.apply_focus_camera(g, 200, false);
         }
@@ -1475,8 +1497,8 @@ impl TvState {
         }
         self.manual_lock = false;
         self.cached_tv = None;
-        self.crisp_target = None;
         self.world_screen_rect = None;
+        self.world_occluded = false;
         self.surface.hide_world_screen(g);
         self.last_scan_pos = None;
         if self.tv_power {
@@ -1560,6 +1582,8 @@ impl TvState {
             let _ = g.stop_rendering_cameras(300);
             cam.destroy();
         }
+        self.world_screen_rect = None;
+        self.surface.hide_world_screen(g);
         viper::log!("in-game-tv: focus/emulator pass-through OFF");
     }
 
@@ -1742,13 +1766,6 @@ impl TvState {
                         }
                     }
                 }
-            } else if let Some(c) = self.crisp_target.as_ref() {
-                if !candidate_still_alive(c) {
-                    self.crisp_target = None;
-                    self.world_screen_rect = None;
-                    self.surface.hide_world_screen(g);
-                    need_rebind = true;
-                }
             }
             if need_rebind && self.cfg.auto_lock {
                 self.last_scan_ms = now;
@@ -1808,19 +1825,6 @@ impl TvState {
                         }
                     }
                     BindingHealth::Intact => {}
-                }
-            }
-        } else if let Some(c) = self.crisp_target.as_ref() {
-            if now.saturating_sub(self.last_alive_check_ms) >= health_interval {
-                self.last_alive_check_ms = now;
-                if !candidate_still_alive(c) {
-                    self.crisp_target = None;
-                    self.world_screen_rect = None;
-                    self.surface.hide_world_screen(g);
-                    self.manual_lock = false;
-                    self.last_logged_bind_sig = (0, 0, 0);
-                    self.last_scan_ms = 0;
-                    self.last_scan_pos = None;
                 }
             }
         }
@@ -1921,16 +1925,45 @@ impl TvState {
             let _ = self.surface.sync_pip(g, self.cfg.pip, true, pip_zoom);
         }
 
-        // Drive 60 FPS Post-TAA Crisp Front Screen projection onto the locked TV's front bezel!
-        // Back-face culled (`facing_dot >= 0.42`, NEVER appears on the back of the TV!), wall-
-        // occlusion checked via throttled `Hits::MAP` raycast, and hidden during PiP Theater Zoom.
-        if self.cfg.render_mode == TvRenderMode::CrispScreen
-            && !(pip_active && pip_zoom > 0.05)
-            && dist_now.is_some_and(|d| d <= TV_ACTIVE_MAX_DIST_M)
+        // Front-Only Back-of-TV Gating for the 3D TV model (`WorldShader` / `FocusCrisp`):
+        // When the camera walks behind the TV's screen plane, instantly swap bound slots back to
+        // their saved vanilla dark plastic texture (zero re-scan/re-bind cost!) so the live video
+        // NEVER appears on the back of the TV; restore live video instantaneously when in front!
+        let cam = g.rendered_camera();
+        if let Some(b) = self.binding.as_mut() {
+            let front_img = self.surface.front_image();
+            let want_blank = self.cfg.hide_back_of_tv
+                && should_blank_back_of_tv(
+                    cam.position,
+                    b.candidate.world_center,
+                    self.resolved_front_normal,
+                    b.is_backface_blanked(),
+                );
+            if !b.set_backface_blanked(want_blank, front_img) {
+                self.binding = None;
+                self.manual_lock = false;
+                self.last_logged_bind_sig = (0, 0, 0);
+                self.last_scan_ms = 0;
+                self.last_scan_pos = None;
+            }
+        }
+
+        // Optional Crisp Focus Overlay (`TvRenderMode::FocusCrisp`):
+        // NEVER floats on the 3rd-person HUD while walking around! Activates ONLY while Focus Mode
+        // is active, PiP is Off, and the Focus Camera has finished gliding (`!cam.is_blending()`)
+        // so the screen is dead-center, stationary, pixel-locked, zero-ghosting, and zero-churn!
+        let focus_cam_settled = self
+            .focus_cam
+            .is_some_and(|c| c.exists() && !c.is_blending());
+        if should_show_focus_crisp_overlay(
+            self.cfg.render_mode,
+            self.focus_mode,
+            pip_active,
+            focus_cam_settled,
+        ) && dist_now.is_some_and(|d| d <= TV_ACTIVE_MAX_DIST_M)
         {
-            if let Some(cand) = self.crisp_target.as_ref() {
-                let cam = g.rendered_camera();
-                let front_n = effective_front_normal(cand.screen_normal, self.focus_flip_side);
+            if let Some(cand) = self.binding.as_ref().map(|b| &b.candidate) {
+                let front_n = self.resolved_front_normal;
                 let (front_center, _) = tv_front_bezel_corners(
                     cand.world_center,
                     front_n,
@@ -1938,7 +1971,7 @@ impl TvState {
                     cand.height_m(),
                 );
                 if self.last_occlusion_check_ms == 0
-                    || now.saturating_sub(self.last_occlusion_check_ms) >= 100
+                    || now.saturating_sub(self.last_occlusion_check_ms) >= 150
                 {
                     self.last_occlusion_check_ms = now;
                     let probe_to = Vec3::new(
@@ -1953,13 +1986,15 @@ impl TvState {
                         .map(|h| h.position);
                     self.world_occluded = is_raycast_occluded(cam.position, front_center, hit);
                 }
-                let projected = project_tv_front_screen(
+                let (ui_w, ui_h) = current_ui_stage_size();
+                let projected = project_tv_front_screen_sized(
                     cam,
                     cand.world_center,
-                    cand.screen_normal,
-                    self.focus_flip_side,
+                    front_n,
                     cand.width_m(),
                     cand.height_m(),
+                    ui_w,
+                    ui_h,
                     self.world_occluded,
                 );
                 let stabilized = projected.map(|r| {
@@ -1975,6 +2010,7 @@ impl TvState {
                 self.surface.hide_world_screen(g);
             }
         } else {
+            self.world_screen_rect = None;
             self.surface.hide_world_screen(g);
         }
 
@@ -2431,13 +2467,9 @@ impl TvMenu {
                 }
             }
         };
-        let shader_label = if s.cfg.render_mode == TvRenderMode::CrispScreen {
-            "Crisp Front Screen (Post-TAA)".into()
-        } else {
-            match s.binding.as_ref() {
-                Some(b) => b.target.label(b.candidate.shader_count),
-                None => "Lock a TV first".into(),
-            }
+        let shader_label = match s.binding.as_ref() {
+            Some(b) => b.target.label(b.candidate.shader_count),
+            None => "Lock a TV first".into(),
         };
 
         Page::new(
@@ -2617,19 +2649,21 @@ impl TvMenu {
                     .description("Cycle how 4:3 PS2/retro or ultrawide sources fit the 16:9 TV."),
                 Row::action("Brightness")
                     .detail(format!("{}%", s.cfg.brightness))
-                    .description("Step screen brightness & shadow lift (50% - 300%, default 100%)."),
+                    .description("Step screen brightness & soft-shoulder shadow lift (50% - 300%, default 145%)."),
                 Row::toggle("Retro CRT Scanlines", s.cfg.crt_scanlines)
                     .description("Subtle classic CRT scanline filter (great for PS2/RetroArch!)."),
                 Row::action("Picture-in-Picture Fallback")
                     .detail(s.cfg.pip.label())
                     .description("Cycle floating screen mode for watching even away from a TV prop."),
+                Row::toggle("Hide Back of TV (Front-Only)", s.cfg.hide_back_of_tv)
+                    .description("Automatically shows vanilla dark plastic when viewing the TV from behind (never renders video on the back!)."),
                 Row::toggle("Auto-Lock Nearest TV", s.cfg.auto_lock)
                     .description("Automatically lock onto the nearest TV prop when powered on."),
                 Row::toggle("Auto Power On at Launch", s.cfg.auto_power_on)
                     .description("Automatically power the TV on when GTA VI loads (OFF by default for 0 FPS overhead)."),
                 Row::action("TV Render Mode")
                     .detail(s.cfg.render_mode.label())
-                    .description("Crisp Front Screen = zero TAA ghosting, full vivid brightness & front-only; World Shader = PBR prop material."),
+                    .description("3D TV Model = attached to the real 3D TV prop; + Crisp Focus Overlay = zero-ghosting post-TAA overlay ONLY while stationary in Focus Mode."),
             ],
         )
     }
@@ -2726,10 +2760,20 @@ impl MenuHandler for TvMenu {
                             s.last_uploaded_gen = None;
                         }
                         (PAGE_PICTURE, 6) => {
+                            s.cfg.hide_back_of_tv = on;
+                            s.cfg.save_to_settings(g);
+                            if !on {
+                                let front_img = s.surface.front_image();
+                                if let Some(b) = s.binding.as_mut() {
+                                    let _ = b.set_backface_blanked(false, front_img);
+                                }
+                            }
+                        }
+                        (PAGE_PICTURE, 7) => {
                             s.cfg.auto_lock = on;
                             s.cfg.save_to_settings(g);
                         }
-                        (PAGE_PICTURE, 7) => {
+                        (PAGE_PICTURE, 8) => {
                             s.cfg.auto_power_on = on;
                             s.cfg.save_to_settings(g);
                         }
@@ -2784,14 +2828,7 @@ impl MenuHandler for TvMenu {
                     self.refresh_current_page(menu);
                 }
                 (PAGE_MAIN, 4) => {
-                    let msg = {
-                        let mut s = self.0.borrow_mut();
-                        if s.cfg.render_mode == TvRenderMode::CrispScreen {
-                            Some("Crisp Front Screen active (switch TV Render Mode to World Shader to pick prop shader slots)".into())
-                        } else {
-                            s.cycle_shader_target(g)
-                        }
-                    };
+                    let msg = self.0.borrow_mut().cycle_shader_target(g);
                     if let Some(m) = msg {
                         let _ = g.notify(&format!("TV Screen: {m}"));
                     } else {
@@ -2821,7 +2858,6 @@ impl MenuHandler for TvMenu {
                 (PAGE_MAIN, 9) | (PAGE_TARGET, 4) => {
                     {
                         let mut s = self.0.borrow_mut();
-                        s.crisp_target = None;
                         s.world_screen_rect = None;
                         s.restore_tv();
                         s.surface.hide_world_screen(g);
@@ -3087,7 +3123,7 @@ impl MenuHandler for TvMenu {
                     }
                     self.refresh_current_page(menu);
                 }
-                (PAGE_PICTURE, 8) => {
+                (PAGE_PICTURE, 9) => {
                     let label = {
                         let mut s = self.0.borrow_mut();
                         let next = s.cfg.render_mode.next();
@@ -3118,8 +3154,8 @@ mod tests {
     use tv_target::{
         clamp_focus_distance, compute_focus_camera, compute_focus_camera_with_clearance,
         compute_world_bounds_and_normal, desired_focus_distance, orient_normal_with_companion,
-        score_tv_candidate, FocusClearance, TvScoreInput, JASON_TV_WORLD_CENTER,
-        MODEL_JASON_LIVING_ROOM_TV, POOL_OBJECT,
+        project_tv_front_screen, score_tv_candidate, FocusClearance, TvScoreInput,
+        JASON_TV_WORLD_CENTER, MODEL_JASON_LIVING_ROOM_TV, POOL_OBJECT,
     };
     use vsrf::{parse_vsrf_header, poll_vsrf_region, VSRF_MAGIC, VSRF_VERSION};
 
@@ -4475,12 +4511,15 @@ mod tests {
         use tv_target::should_bind_companion_in_world_shader;
         use viper::camera::CameraView;
 
-        // RenderMode defaults to CrispScreen (zero TAA ghosting) and parses/cycles cleanly.
-        assert_eq!(TvConfig::default().render_mode, TvRenderMode::CrispScreen);
-        assert_eq!(TvRenderMode::parse("crisp"), TvRenderMode::CrispScreen);
+        // RenderMode defaults to WorldShader (true 3D TV model, NEVER floating on 3rd-person HUD!),
+        // migrates legacy `"crisp"` -> WorldShader, and supports opt-in `"focus_crisp"`.
+        assert_eq!(TvConfig::default().render_mode, TvRenderMode::WorldShader);
+        assert!(TvConfig::default().hide_back_of_tv);
         assert_eq!(TvRenderMode::parse("shader"), TvRenderMode::WorldShader);
-        assert_eq!(TvRenderMode::CrispScreen.next(), TvRenderMode::WorldShader);
-        assert_eq!(TvRenderMode::WorldShader.next(), TvRenderMode::CrispScreen);
+        assert_eq!(TvRenderMode::parse("crisp"), TvRenderMode::WorldShader);
+        assert_eq!(TvRenderMode::parse("focus_crisp"), TvRenderMode::FocusCrisp);
+        assert_eq!(TvRenderMode::WorldShader.next(), TvRenderMode::FocusCrisp);
+        assert_eq!(TvRenderMode::FocusCrisp.next(), TvRenderMode::WorldShader);
 
         // Wall occlusion: wall hit 1.5 m away blocks TV 3.0 m away -> occluded; hit on TV itself
         // (2.95 m) is NOT treated as an occluder!
@@ -4532,5 +4571,125 @@ mod tests {
             ShaderTarget::AutoScreen,
             1
         ));
+    }
+
+    #[test]
+    fn back_of_tv_guard_hides_video_behind_tv_with_hysteresis_and_shows_front() {
+        let tv = JASON_TV_WORLD_CENTER;
+        let front_n = Vec3::new(1.0, 0.0, 0.0); // Living room is +X
+
+        // Camera in front (+1.5 m): NOT blanked (live video shows on front screen).
+        let front_cam = Vec3::new(tv.x + 1.5, tv.y, tv.z);
+        assert!(!should_blank_back_of_tv(front_cam, tv, front_n, false));
+        assert!(!should_blank_back_of_tv(front_cam, tv, front_n, true));
+
+        // Camera behind (-0.5 m): BLANKED (vanilla dark back casing, zero video on back of TV!).
+        let back_cam = Vec3::new(tv.x - 0.5, tv.y, tv.z);
+        assert!(should_blank_back_of_tv(back_cam, tv, front_n, false));
+        assert!(should_blank_back_of_tv(back_cam, tv, front_n, true));
+
+        // Inside the ±3 cm hysteresis band right at the bezel edge: preserves previous state!
+        let edge_cam = Vec3::new(tv.x, tv.y + 1.0, tv.z);
+        assert!(!should_blank_back_of_tv(edge_cam, tv, front_n, false));
+        assert!(should_blank_back_of_tv(edge_cam, tv, front_n, true));
+    }
+
+    #[test]
+    fn resolve_tv_front_normal_handles_hotel_window_wall_canonical_and_flip() {
+        let tv = JASON_TV_WORLD_CENTER;
+        let raw_n = Vec3::new(1.0, 0.0, 0.0);
+
+        // 1. Canonical TV in open living room keeps +X even if player happens to stand behind it.
+        let n_canon = resolve_tv_front_normal(
+            raw_n,
+            true,
+            false,
+            tv,
+            Some(Vec3::new(tv.x - 1.0, tv.y, tv.z)),
+            FocusClearance { front_hit_m: Some(3.5), back_hit_m: Some(2.0) },
+        );
+        assert!((n_canon.x - 1.0).abs() < 1e-4);
+
+        // 2. Hotel TV backed against window/wall (+X blocked at 0.25 m, -X open into room): flips to -X!
+        let n_hotel = resolve_tv_front_normal(
+            raw_n,
+            true,
+            false,
+            tv,
+            None,
+            FocusClearance { front_hit_m: Some(0.25), back_hit_m: None },
+        );
+        assert!((n_hotel.x + 1.0).abs() < 1e-4, "blocked window side must flip to open room side");
+
+        // 3. Non-canonical prop uses player side tiebreaker when clearance is symmetric.
+        let n_non_canon = resolve_tv_front_normal(
+            raw_n,
+            false,
+            false,
+            tv,
+            Some(Vec3::new(tv.x - 2.0, tv.y, tv.z)),
+            FocusClearance::default(),
+        );
+        assert!((n_non_canon.x + 1.0).abs() < 1e-4);
+
+        // 4. Explicit Flip Side override always inverts cleanly.
+        let n_flipped = resolve_tv_front_normal(
+            raw_n,
+            true,
+            true,
+            tv,
+            Some(Vec3::new(tv.x + 2.0, tv.y, tv.z)),
+            FocusClearance::default(),
+        );
+        assert!((n_flipped.x + 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn focus_crisp_overlay_never_floats_on_3rd_person_hud_and_scales_to_ui_size() {
+        use viper::camera::CameraView;
+
+        // Default WorldShader NEVER activates the Scaleform HUD overlay.
+        assert!(!should_show_focus_crisp_overlay(TvRenderMode::WorldShader, false, false, false));
+        assert!(!should_show_focus_crisp_overlay(TvRenderMode::WorldShader, true, false, true));
+
+        // FocusCrisp NEVER activates while walking around in 3rd-person (`focus_mode=false`),
+        // NEVER while PiP is active, and NEVER mid-camera-blend (`focus_cam_settled=false`)!
+        assert!(!should_show_focus_crisp_overlay(TvRenderMode::FocusCrisp, false, false, true));
+        assert!(!should_show_focus_crisp_overlay(TvRenderMode::FocusCrisp, true, true, true));
+        assert!(!should_show_focus_crisp_overlay(TvRenderMode::FocusCrisp, true, false, false));
+        assert!(should_show_focus_crisp_overlay(TvRenderMode::FocusCrisp, true, false, true));
+
+        // Projection honors live UI stage dimensions (e.g. 2560x1440) rather than hardcoding 1080p!
+        let tv = JASON_TV_WORLD_CENTER;
+        let front_n = Vec3::new(1.0, 0.0, 0.0);
+        let cam_pos = Vec3::new(tv.x + 1.25, tv.y, tv.z);
+        let cam = CameraView {
+            position: cam_pos,
+            rotation: math::look_rotation(cam_pos, tv),
+            fov: 46.0,
+        };
+        let r1080 = project_tv_front_screen_sized(cam, tv, front_n, 1.25, 0.77, 1920.0, 1080.0, false)
+            .expect("1080p Focus projection must succeed");
+        let r1440 = project_tv_front_screen_sized(cam, tv, front_n, 1.25, 0.77, 2560.0, 1440.0, false)
+            .expect("1440p Focus projection must succeed");
+        let cx = r1440.x + r1440.width * 0.5;
+        let cy = r1440.y + r1440.height * 0.5;
+        assert!((cx - 1280.0).abs() < 4.0, "expected centered x≈1280 at 1440p, got {cx}");
+        assert!(
+            cy < 720.0 && (720.0 - cy) < 55.0,
+            "expected bezel-lifted y slightly above 720 at 1440p, got {cy}"
+        );
+        assert!(
+            ((r1440.width / r1080.width) - (2560.0 / 1920.0)).abs() < 0.01,
+            "1440p projection width must scale linearly with UI stage size"
+        );
+
+        // Soft-shoulder brightness default (145%) lifts dim PBR midtones WITHOUT clipping brights!
+        assert_eq!(BRIGHTNESS_DEFAULT, 145);
+        let lut145 = gpu_tex::build_brightness_lut(BRIGHTNESS_DEFAULT);
+        assert_eq!(lut145[0], 0);
+        assert!(lut145[128] > 180, "145% default must lift dim indoor PBR midtones");
+        assert!(lut145[200] < 255, "soft-shoulder curve must preserve highlight detail at 145%");
+        assert_eq!(lut145[255], 255);
     }
 }

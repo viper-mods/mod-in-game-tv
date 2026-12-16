@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.1.11
+
+- **Restored True 3D TV Model (`3D TV Model (In-World)`) as Default — Eliminated Floating HUD Mini-PiP**:
+  - Fixed `v0.1.10`'s `CrispScreen` mode appearing attached to the player's HUD like a floating mini-PiP (caused by Scaleform `ImageLayer` rendering in the 2D HUD pass on top of Jason's body/world, destroying/reloading its `Loader` on every >1.5 px camera move, and hardcoding `1920×1080` instead of live `ui_size()`).
+  - Default render mode is now **`3D TV Model (In-World)`** (`TvRenderMode::WorldShader`, auto-migrating legacy `"crisp"` configs) so the live stream is 100% physically attached to the 3D TV prop with true perspective and GPU depth occlusion behind Jason, chairs, and walls.
+  - Replaced always-on 2D HUD projection with opt-in **`3D TV + Crisp Focus Overlay`** (`TvRenderMode::FocusCrisp`): renders on the real 3D TV model while walking around in 3rd-person, and switches to a pixel-locked, `ui_size()`-scaled post-TAA overlay ONLY while stationary in settled Focus / Emulator Mode (`!cam.is_blending()`, PiP off).
+- **Fixed Back-of-TV Rendering on `WorldShader` (`Hide Back of TV (Front-Only)`, Default ON)**:
+  - On `Jason TV #868e` (`0x5e8929157760868e`), `Shader #2 of 7` (`sh[2]`) maps UVs onto both the front screen and rear surface. Added zero-rebind **Front-Only Back-of-TV Gating** (`ActiveTvBinding::set_backface_blanked` + `resolve_tv_front_normal` + `should_blank_back_of_tv` with `±3 cm` hysteresis): walking behind the TV instantly restores the vanilla dark plastic texture on the back casing while keeping the TV lock & streaming refs intact, and walking back in front restores the live video in `< 0.005 ms`!
+  - Resolves each TV's authoritative room-facing front normal once on lock using canonical `-basis[1]`, `T10` companion offset, `Hits::MAP` room-clearance raycasts (for hotel/motel window TVs), and live `Flip Focus Side` override, and logs `LOD0` geometry-to-shader mappings once per lock.
+- **Brighter In-World TV Picture with Soft-Shoulder Highlight Protection**:
+  - Restored default brightness to **`145%`** (`BRIGHTNESS_DEFAULT = 145`) with an upgraded soft-shoulder shadow/midtone lift LUT that lifts dim indoor ACES-tonemapped PBR midtones without harsh white clipping (keeping both the 3D TV model and PiP crisp and colorful).
+
 ## v0.1.10
 
 - **NEW Default Render Mode: Crisp Front Screen (Post-TAA, Zero Ghosting, Full Vivid Brightness)**:
