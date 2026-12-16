@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.1.14
+
+- **Best-of-Both-Worlds Focus Mode (PiP ON -> Zooms PiP; PiP OFF -> Zooms Real 3D TV)**:
+  - Defaulted `focus_theater_overlay` to **`true`**: when Picture-in-Picture is **Off**, Focus Mode zooms straight onto the real 3D in-world TV with zero 2D overlay; when Picture-in-Picture is **On** (any of the 5 positions), Focus Mode automatically zooms the PiP into centered 88% Focus Theater instead of yanking the 3D camera onto an in-world TV! (Users can still toggle `Focus Theater 2D Overlay` Off anytime.)
+- **Fixed Other TVs Across Leonida Disconnecting or Dropping Screens in Different Areas**:
+  - **Viewer-Calibrated Front Normal for All Leonida TVs**: `BackOfTvGuard` previously assumed every prop with `ly < lx` faced `-basis[1]` like Jason's TV, causing non-Jason TVs authored facing `+basis[1]`/`+X`/`-X` to be falsely blanked from the front! Now only verified known TVs (or props refined by a `T10` emissive glass offset) skip viewer-side calibration — every other TV prop in Leonida calibrates its front normal dynamically from the viewer/camera side on bind so the front always stays lit while walking behind still cleanly blanks the back.
+  - **Stationary Re-Acquire Burst (`rebind_retry_until_ms`)**: Previously, if a TV drawable/entity hiccuped (`NeedsRebind`) while you stood still watching it, the 4 m movement gate in `should_run_ambient_tv_scan` prevented re-binding until you walked 4 m away! Now a `6 s` stationary retry burst (`450 ms` cadence) auto-recovers any hiccuping TV in `< 0.5 s` while standing still.
+  - **Graceful `T10` Companion Detach**: When an optional `T10` emissive screen companion despawns while the main TV prop is still live, only the dead companion's slots are detached — keeping the main TV playing with zero disconnect or flicker.
+  - **Multi-Area TV Switching & Out-of-Range Release**: Automatically releases any TV once you walk/drive `> 18 m` away (even if previously manually locked) and uses distance-aware switching (`should_upgrade_or_rebind_tv_with_dist`) so walking from Jason's house or one room to another TV in a bar/motel/club seamlessly switches onto the TV right in front of you (with explicit disconnect/rebind diagnostic reason logging).
+
 ## v0.1.13
 
 - **Fixed: Focus / Zoom Mode No Longer Draws a Giant 2D PiP Overlay Over the 3D TV When PiP Is Off**:

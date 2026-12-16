@@ -302,12 +302,14 @@ impl TvRenderMode {
 pub const BACK_OF_TV_HYSTERESIS_M: f32 = 0.03;
 
 /// Resolves the authoritative unit horizontal front-screen normal for a locked TV prop using the
-/// exact room-clearance + canonical-axis hierarchy:
-/// 1. Starts from `screen_normal` (RAGE `-basis[1]` / `T10` companion offset).
+/// exact viewer-calibrated + room-clearance + canonical-axis hierarchy:
+/// 1. Starts from `screen_normal` (RAGE `-basis[1]` / `basis[0]` / `T10` companion offset).
 /// 2. If `+screen_normal` immediately hits a wall/window (`< 0.65 m`) while `-screen_normal` opens
 ///    into the room (`>= 0.95 m` or clear), flips to the open room side (hotel/motel window TVs!).
-/// 3. For non-canonical props (`!has_canonical_front`), uses `player_pos` within `12 m` as a
-///    front-side tiebreaker.
+/// 3. For arbitrary non-verified TV models across Leonida (`!has_canonical_front`, covering any
+///    local axis `+X`, `-X`, `+Y`, or `-Y`!), calibrates the front normal dynamically onto the
+///    viewer's (`cam_pos` / `player_pos`) side within `12 m` so standing in front of ANY TV prop
+///    in Leonida NEVER triggers a false Back-of-TV blank!
 /// 4. Applies explicit `flip_side` (`Flip Focus Side`) override last.
 pub fn resolve_tv_front_normal(
     screen_normal: Vec3,
@@ -346,6 +348,15 @@ pub fn resolve_tv_front_normal(
     } else {
         n
     }
+}
+
+/// Pure helper returning whether an entity's geometry-derived front normal should be trusted as
+/// canonical without viewer-side calibration: ONLY for verified known TV models (e.g. Jason's
+/// living-room TV) — never blindly for arbitrary Leonida TV props that may face `+basis[1]`,
+/// `-basis[1]`, `+basis[0]`, or `-basis[0]`!
+#[inline]
+pub fn model_has_verified_canonical_front(model_hash: u64, geom_canonical: bool) -> bool {
+    geom_canonical && is_known_tv_model(model_hash)
 }
 
 /// Pure front-side camera-plane check for `WorldShader` **Back-of-TV Gating**:
@@ -828,14 +839,16 @@ pub enum BindingHealth {
 }
 
 /// Pure decision helper: returns `true` when `auto_lock` should re-bind `best` over `cur`
-/// (including same-entity upgrades when a `T10` emissive screen companion streams in or respawns
-/// after initial load or game TV power toggling, or when bound slots were lost/invalidated).
+/// (including same-entity upgrades when a `T10` emissive screen companion streams in or respawns,
+/// multi-area switching when the player walks away from `cur` toward a closer TV `best`, or when
+/// bound slots were lost/invalidated).
 #[allow(clippy::too_many_arguments)]
-pub fn should_upgrade_or_rebind_tv(
+pub fn should_upgrade_or_rebind_tv_with_dist(
     cur_entity: usize,
     cur_sg: usize,
     cur_confirmed: bool,
     cur_score: f32,
+    cur_dist_m: f32,
     cur_companion: Option<(usize, usize)>,
     cur_companion_slots: usize,
     cur_health: BindingHealth,
@@ -843,6 +856,7 @@ pub fn should_upgrade_or_rebind_tv(
     best_sg: usize,
     best_confirmed: bool,
     best_score: f32,
+    best_dist_m: f32,
     best_companion: Option<(usize, usize)>,
 ) -> bool {
     if cur_health == BindingHealth::NeedsRebind {
@@ -858,7 +872,51 @@ pub fn should_upgrade_or_rebind_tv(
         }
         return false;
     }
+    // Multi-area / multi-TV room switching: never stay stuck on a distant TV whose frozen bind-time
+    // score was higher (e.g. Jason's +180 bonus) once the player walks up to a different TV!
+    if cur_dist_m.is_finite() && best_dist_m.is_finite() {
+        if cur_dist_m > 14.0 && best_dist_m + 3.0 < cur_dist_m {
+            return true;
+        }
+        if cur_dist_m > 8.0 && best_dist_m < 4.0 {
+            return true;
+        }
+    }
     (best_confirmed && !cur_confirmed) || (best_score > cur_score + 40.0)
+}
+
+/// Compatibility wrapper over [`should_upgrade_or_rebind_tv_with_dist`] when both TVs are equidistant.
+#[allow(clippy::too_many_arguments)]
+pub fn should_upgrade_or_rebind_tv(
+    cur_entity: usize,
+    cur_sg: usize,
+    cur_confirmed: bool,
+    cur_score: f32,
+    cur_companion: Option<(usize, usize)>,
+    cur_companion_slots: usize,
+    cur_health: BindingHealth,
+    best_entity: usize,
+    best_sg: usize,
+    best_confirmed: bool,
+    best_score: f32,
+    best_companion: Option<(usize, usize)>,
+) -> bool {
+    should_upgrade_or_rebind_tv_with_dist(
+        cur_entity,
+        cur_sg,
+        cur_confirmed,
+        cur_score,
+        2.0,
+        cur_companion,
+        cur_companion_slots,
+        cur_health,
+        best_entity,
+        best_sg,
+        best_confirmed,
+        best_score,
+        2.0,
+        best_companion,
+    )
 }
 
 /// Active shader texture binding on one in-world TV prop (+ optional co-located `T10` emissive
@@ -977,7 +1035,7 @@ impl ActiveTvBinding {
                     c.shader_group,
                 )
             });
-            if !comp_alive {
+            if !comp_alive && !self.detach_dead_companion() {
                 self.restore();
                 return false;
             }
@@ -1017,6 +1075,89 @@ impl ActiveTvBinding {
         }
     }
 
+    /// Gracefully drops ONLY dead `T10` companion slots when the optional emissive overlay
+    /// despawns while the main TV prop is still live (zero disconnect / zero flicker!).
+    /// Returns `true` if at least one live main-TV slot remains bound.
+    pub fn detach_dead_companion(&mut self) -> bool {
+        let main_ent = self.candidate.entity_ptr;
+        let mut kept = Vec::with_capacity(self.saved.len());
+        let mut dropped = 0usize;
+        for s in core::mem::take(&mut self.saved) {
+            if s.entity_ptr == main_ent {
+                kept.push(s);
+            } else {
+                if s.streaming_ref != 0 {
+                    streaming_tex_ref_release(s.streaming_ref);
+                }
+                dropped += 1;
+            }
+        }
+        self.saved = kept;
+        self.companion_slots = 0;
+        self.candidate.companion = None;
+        if dropped > 0 && !self.saved.is_empty() {
+            viper::log!(
+                "in-game-tv: T10 companion despawned on model={:#x} (dropped={} slots) — kept {} main TV slots live",
+                self.candidate.model_hash,
+                dropped,
+                self.saved.len()
+            );
+        }
+        !self.saved.is_empty()
+    }
+
+    /// Inspects every saved shader slot (main TV + `T10` companion), gracefully detaching an
+    /// optional dead `T10` companion without disconnecting the main TV, and returning both
+    /// [`BindingHealth`] and a concise diagnostic reason string.
+    pub fn check_health_detailed(&mut self) -> (BindingHealth, &'static str) {
+        if !self.still_alive() {
+            return (BindingHealth::NeedsRebind, "main_entity_lost");
+        }
+        if self.saved.is_empty() {
+            return (BindingHealth::NeedsRebind, "no_live_slots");
+        }
+        if self.companion_slots > 0 {
+            let comp_alive = self.candidate.companion.as_ref().is_some_and(|c| {
+                entity_still_matches(
+                    c.entity_ptr,
+                    c.pool_type,
+                    c.model_hash,
+                    c.drawable,
+                    c.shader_group,
+                )
+            });
+            if !comp_alive && !self.detach_dead_companion() {
+                return (BindingHealth::NeedsRebind, "companion_only_lost");
+            }
+        }
+        let mut overwritten = false;
+        for s in &self.saved {
+            if !plausible(s.shader) || !is_readable(s.shader, 0x40) {
+                return (BindingHealth::NeedsRebind, "shader_ptr_invalid");
+            }
+            let Some(data) = (unsafe { rd::<usize>(s.shader + nm::SHADER_DATA) }) else {
+                return (BindingHealth::NeedsRebind, "shader_data_invalid");
+            };
+            let Some(slot_addr) = instance_slot_addr(data, s.slot) else {
+                return (BindingHealth::NeedsRebind, "shader_slot_oob");
+            };
+            if !plausible(data) || !is_readable(slot_addr, 8) {
+                return (BindingHealth::NeedsRebind, "shader_slot_unreadable");
+            }
+            if !self.backface_blanked {
+                let cur = instance_get_texture_view(data, s.slot);
+                if cur != s.bound_view {
+                    overwritten = true;
+                }
+            }
+        }
+        if overwritten {
+            (BindingHealth::SlotsOverwritten, "shader_slot_overwritten")
+        } else {
+            (BindingHealth::Intact, "ok")
+        }
+    }
+
     /// Inspects every saved shader slot (main TV + `T10` companion) to detect both entity/companion
     /// stream-out and GTA VI script / Alt-Tab shader-slot overwrites. Zero per-slot heap allocations!
     pub fn check_health(&self) -> BindingHealth {
@@ -1034,7 +1175,13 @@ impl ActiveTvBinding {
                 )
             });
             if !comp_alive {
-                return BindingHealth::NeedsRebind;
+                let has_main_slot = self
+                    .saved
+                    .iter()
+                    .any(|s| s.entity_ptr == self.candidate.entity_ptr);
+                if !has_main_slot {
+                    return BindingHealth::NeedsRebind;
+                }
             }
         }
         let mut overwritten = false;
@@ -1222,7 +1369,8 @@ impl ActiveTvBinding {
             self.release_held_refs_only();
             return false;
         }
-        // Validate any bound T10 companion entity ONCE per frame (instead of per slot).
+        // Validate any bound T10 companion entity ONCE per frame (gracefully detaching only the
+        // optional companion if it despawns while the main TV stays live!).
         if self.companion_slots > 0 {
             let comp_alive = self.candidate.companion.as_ref().is_some_and(|c| {
                 entity_still_matches(
@@ -1233,7 +1381,7 @@ impl ActiveTvBinding {
                     c.shader_group,
                 )
             });
-            if !comp_alive {
+            if !comp_alive && !self.detach_dead_companion() {
                 self.restore();
                 return false;
             }
@@ -2286,8 +2434,13 @@ pub fn scan_nearby_tvs(
                 continue;
             }
             let basis = entity_basis(ptr);
-            let (world_center, world_extents, screen_normal, has_canonical_front) =
+            let (world_center, world_extents, screen_normal, geom_canonical) =
                 compute_world_bounds_and_normal(pos, basis, lmin, lmax);
+            // Only verified known TV models (or props later refined by a `T10` emissive glass
+            // offset) skip viewer-side front calibration — arbitrary Leonida TV props facing `+X`,
+            // `-X`, `+Y`, or `-Y` calibrate cleanly to the viewer's side so `BackOfTvGuard` NEVER
+            // blanks them from the front!
+            let has_canonical_front = model_has_verified_canonical_front(mh, geom_canonical);
 
             let width = world_extents[0].max(world_extents[1]);
             let height = world_extents[2];

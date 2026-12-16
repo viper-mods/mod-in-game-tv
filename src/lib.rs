@@ -46,13 +46,15 @@ use gpu_tex::{
 use media::{MediaKind, MediaLibrary};
 use tv_target::{
     compute_focus_camera_with_clearance, desired_focus_distance, find_companion_for_tv,
-    resolve_tv_front_normal, scan_nearby_tvs, should_blank_back_of_tv, should_upgrade_or_rebind_tv,
-    try_revalidate_cached_tv, ActiveTvBinding, BindingHealth, FocusClearance, SafehouseSpot,
-    ShaderTarget, TvCandidate, TvRenderMode, FOCUS_WALL_MARGIN_M, POOL_BUILDING, SAFEHOUSE_SPOTS,
+    resolve_tv_front_normal, scan_nearby_tvs, should_blank_back_of_tv,
+    should_upgrade_or_rebind_tv_with_dist, try_revalidate_cached_tv, ActiveTvBinding,
+    BindingHealth, FocusClearance, SafehouseSpot, ShaderTarget, TvCandidate, TvRenderMode,
+    FOCUS_WALL_MARGIN_M, POOL_BUILDING, SAFEHOUSE_SPOTS,
 };
 #[cfg(test)]
 use tv_target::{
-    is_raycast_occluded, project_tv_front_screen_sized, stabilize_projected_rect,
+    is_raycast_occluded, project_tv_front_screen_sized, should_upgrade_or_rebind_tv,
+    stabilize_projected_rect,
 };
 use vsrf::{VsrfConsumer, VsrfFrame};
 
@@ -86,13 +88,14 @@ const FOCUS_PIP_ON_HINT: &str =
 const FOCUS_OFF_MSG: &str = "Focus / Emulator Pass-Through OFF";
 
 /// Pure decision helper: Focus / Emulator Pass-Through Mode expands Picture-in-Picture into a
-/// centered 88% 2D Theater overlay ONLY when BOTH Picture-in-Picture is explicitly enabled
-/// (`mode != PipMode::Off`) AND the user explicitly opted into `focus_theater_overlay` (default
-/// `false`).
+/// centered 88% 2D Theater overlay whenever Picture-in-Picture is enabled (`mode != PipMode::Off`)
+/// and `focus_theater_overlay` is enabled (default `true`).
 ///
-/// When PiP is Off (or `focus_theater_overlay` is Off), Focus Mode ALWAYS zooms the 3D camera
-/// onto the real 3D TV prop so the player views the live picture directly on the 3D TV screen with
-/// ZERO 2D overlay!
+/// - When PiP is **OFF**: ALWAYS returns `false` -> ZERO 2D overlay! Focus zooms the 3D camera
+///   straight onto the real 3D in-world TV.
+/// - When PiP is **ON**: returns `true` by default -> Focus smoothly zooms the PiP into Focus
+///   Theater (never yanking the 3D camera onto a distant in-world TV!), unless the user toggles
+///   `Focus Theater 2D Overlay` OFF.
 #[inline]
 pub const fn focus_uses_pip_zoom(mode: PipMode, focus_theater_overlay: bool) -> bool {
     !matches!(mode, PipMode::Off) && focus_theater_overlay
@@ -379,6 +382,11 @@ const CAPTURE_PERF_LOG_INTERVAL_MS: u64 = 10_000;
 /// Minimum cooldown & player movement required before repeating an ambient empty-room TV scan.
 pub const AMBIENT_SCAN_INTERVAL_MS: u64 = 3500;
 pub const AMBIENT_SCAN_MOVE_DIST_M: f32 = 4.0;
+/// Fast stationary re-acquire retry cadence & burst duration after a TV drawable/entity hiccup
+/// (`NeedsRebind`), so standing still watching any Leonida TV auto-recovers in `< 0.5 s` without
+/// having to walk 4 m away!
+pub const REBIND_RETRY_INTERVAL_MS: u64 = 450;
+pub const REBIND_RETRY_WINDOW_MS: u64 = 6_000;
 /// Foreground window poll interval (6 Hz instead of 60 Hz).
 const FG_POLL_INTERVAL_MS: u64 = 150;
 
@@ -445,6 +453,23 @@ pub fn should_run_ambient_tv_scan(
         None => true,
         Some(prev) => prev.distance(player_pos) >= AMBIENT_SCAN_MOVE_DIST_M,
     }
+}
+
+/// Pure stationary rebind-retry gate: while recovering from a recent `NeedsRebind` (drawable/LOD/
+/// streaming swap on any Leonida TV), retries every `450 ms` for up to `6 s` WITHOUT requiring
+/// the player to walk 4 m!
+#[inline]
+pub const fn should_run_rebind_retry(now_ms: u64, last_scan_ms: u64, retry_until_ms: u64) -> bool {
+    retry_until_ms > now_ms
+        && (last_scan_ms == 0 || now_ms.saturating_sub(last_scan_ms) >= REBIND_RETRY_INTERVAL_MS)
+}
+
+/// Pure out-of-range release check: releases a bound TV (even if manually locked) once the player
+/// walks/drives past `TV_ACTIVE_MAX_DIST_M` (`18 m`) so entering a new area immediately locks onto
+/// the new area's TV instead of staying stuck on a distant interior's TV!
+#[inline]
+pub fn should_release_distant_tv(dist_to_tv_m: f32) -> bool {
+    dist_to_tv_m.is_finite() && dist_to_tv_m > TV_ACTIVE_MAX_DIST_M
 }
 
 /// Generation key `(source_idx, frame_seq, blit_params_packed, surface_gen)` for frame-upload dedup.
@@ -531,8 +556,9 @@ impl TvSource {
 pub struct TvConfig {
     pub auto_power_on: bool,
     pub render_mode: TvRenderMode,
-    /// Opt-in (default `false`): when Picture-in-Picture is enabled, expand PiP into a centered
-    /// 88% 2D Theater overlay during Focus Mode. NEVER activates when PiP is Off!
+    /// When Picture-in-Picture is enabled (default `true`), Focus Mode zooms the PiP into a
+    /// centered 88% Theater view instead of aiming the 3D camera at an in-world TV. NEVER activates
+    /// when PiP is Off!
     pub focus_theater_overlay: bool,
     pub hide_back_of_tv: bool,
     pub emissive_glow: EmissiveGlow,
@@ -556,7 +582,7 @@ impl Default for TvConfig {
         Self {
             auto_power_on: false,
             render_mode: TvRenderMode::WorldShader,
-            focus_theater_overlay: false,
+            focus_theater_overlay: true,
             hide_back_of_tv: true,
             emissive_glow: EmissiveGlow::Vivid,
             source: TvSource::Channel,
@@ -723,6 +749,7 @@ struct TvState {
     last_frame_ms: u64,
     last_scan_ms: u64,
     last_scan_pos: Option<Vec3>,
+    rebind_retry_until_ms: u64,
     last_companion_probe_ms: u64,
     last_alive_check_ms: u64,
     last_fg_poll_ms: u64,
@@ -787,6 +814,7 @@ impl TvState {
             last_frame_ms: 0,
             last_scan_ms: 0,
             last_scan_pos: None,
+            rebind_retry_until_ms: 0,
             last_companion_probe_ms: 0,
             last_alive_check_ms: 0,
             last_fg_poll_ms: 0,
@@ -925,18 +953,26 @@ impl TvState {
         }
     }
 
+    fn viewer_pos_for_front_calibration(g: &Game<'_>, tv_center: Vec3) -> Option<Vec3> {
+        let cam_pos = g.rendered_camera().position;
+        if cam_pos.is_finite() && cam_pos.distance(tv_center) <= 12.0 {
+            return Some(cam_pos);
+        }
+        g.player().ok().and_then(|p| p.position().ok())
+    }
+
     fn refresh_resolved_front_normal(&mut self, g: &Game<'_>) {
         let Some(cand) = self.binding.as_ref().map(|b| b.candidate.clone()) else {
             return;
         };
-        let ppos = g.player().ok().and_then(|p| p.position().ok());
+        let viewer = Self::viewer_pos_for_front_calibration(g, cand.world_center);
         let clearance = Self::probe_focus_clearance(g, &cand);
         self.resolved_front_normal = resolve_tv_front_normal(
             cand.screen_normal,
             cand.has_canonical_front,
             self.focus_flip_side,
             cand.world_center,
-            ppos,
+            viewer,
             clearance,
         );
     }
@@ -1110,17 +1146,18 @@ impl TvState {
         if let Some(mut b) = ActiveTvBinding::bind(cand, target, img) {
             let flip = Self::saved_flip_side(g, b.candidate.model_hash);
             self.focus_flip_side = flip;
-            let ppos = g.player().ok().and_then(|p| p.position().ok());
+            let viewer = Self::viewer_pos_for_front_calibration(g, b.candidate.world_center);
             let clearance = Self::probe_focus_clearance(g, &b.candidate);
             let front_n = resolve_tv_front_normal(
                 b.candidate.screen_normal,
                 b.candidate.has_canonical_front,
                 flip,
                 b.candidate.world_center,
-                ppos,
+                viewer,
                 clearance,
             );
             self.resolved_front_normal = front_n;
+            self.rebind_retry_until_ms = 0;
             if self.cfg.hide_back_of_tv {
                 let cam_pos = g.rendered_camera().position;
                 if should_blank_back_of_tv(cam_pos, b.candidate.world_center, front_n, false) {
@@ -1224,6 +1261,12 @@ impl TvState {
             return false;
         }
         if let Some(cur) = self.binding.as_ref() {
+            let cur_dist_m = g
+                .player()
+                .ok()
+                .and_then(|p| p.position().ok())
+                .map(|ppos| ppos.distance(cur.candidate.world_center))
+                .unwrap_or(cur.candidate.distance);
             let cur_comp = cur
                 .candidate
                 .companion
@@ -1234,11 +1277,12 @@ impl TvState {
                 .as_ref()
                 .map(|c| (c.entity_ptr, c.shader_group));
             let health = cur.check_health();
-            let should_rebind = should_upgrade_or_rebind_tv(
+            let should_rebind = should_upgrade_or_rebind_tv_with_dist(
                 cur.candidate.entity_ptr,
                 cur.candidate.shader_group,
                 cur.candidate.is_confirmed_tv(),
                 cur.candidate.score,
+                cur_dist_m,
                 cur_comp,
                 cur.companion_slot_count(),
                 health,
@@ -1246,6 +1290,7 @@ impl TvState {
                 best.shader_group,
                 best.is_confirmed_tv(),
                 best.score,
+                best.distance,
                 best_comp,
             );
             if !should_rebind {
@@ -1844,24 +1889,31 @@ impl TvState {
             let mut need_rebind = !self.has_locked_tv();
             let mut probe_companion_only = false;
             if let Some(b) = self.binding.as_mut() {
-                match b.check_health() {
+                let (health, reason) = b.check_health_detailed();
+                match health {
                     BindingHealth::NeedsRebind => {
                         viper::log!(
-                            "in-game-tv: recovery detected stale TV binding (model={:#x}), re-binding",
+                            "in-game-tv: recovery detected stale TV binding (model={:#x}, reason={reason}), re-binding",
                             b.candidate.model_hash
                         );
                         self.binding = None;
                         self.manual_lock = false;
                         self.last_logged_bind_sig = (0, 0, 0);
                         self.last_scan_pos = None;
+                        self.rebind_retry_until_ms = now.saturating_add(REBIND_RETRY_WINDOW_MS);
                         need_rebind = true;
                     }
                     BindingHealth::SlotsOverwritten | BindingHealth::Intact => {
                         if front != 0 && !b.update_image_ex(front, true) {
+                            viper::log!(
+                                "in-game-tv: recovery update_image_ex failed (model={:#x}, reason=invalid_entity_or_slot), re-binding",
+                                b.candidate.model_hash
+                            );
                             self.binding = None;
                             self.manual_lock = false;
                             self.last_logged_bind_sig = (0, 0, 0);
                             self.last_scan_pos = None;
+                            self.rebind_retry_until_ms = now.saturating_add(REBIND_RETRY_WINDOW_MS);
                             need_rebind = true;
                         } else if b.companion_slot_count() == 0 {
                             probe_companion_only = b.candidate.is_confirmed_tv();
@@ -1875,6 +1927,26 @@ impl TvState {
             } else if probe_companion_only {
                 self.last_companion_probe_ms = now;
                 let _ = self.try_attach_companion_to_locked_tv(g);
+            }
+        }
+
+        // Release any distant TV (> 18 m away, even if previously manually locked) so walking or
+        // driving into a new area of Leonida immediately unlocks and auto-binds the new area's TV!
+        if let Some((mh, dist)) = self
+            .locked_tv_candidate()
+            .map(|c| (c.model_hash, ppos.distance(c.world_center)))
+        {
+            if should_release_distant_tv(dist) {
+                viper::log!(
+                    "in-game-tv: released out-of-range TV (model={:#x}, dist={:.1}m, reason=distance)",
+                    mh,
+                    dist
+                );
+                self.restore_tv();
+                self.manual_lock = false;
+                self.last_logged_bind_sig = (0, 0, 0);
+                self.last_scan_ms = 0;
+                self.last_scan_pos = None;
             }
         }
 
@@ -1896,11 +1968,12 @@ impl TvState {
         if let Some(b) = self.binding.as_mut() {
             if now.saturating_sub(self.last_alive_check_ms) >= health_interval {
                 self.last_alive_check_ms = now;
-                match b.check_health() {
+                let (health, reason) = b.check_health_detailed();
+                match health {
                     BindingHealth::NeedsRebind => {
                         let mh = b.candidate.model_hash;
                         viper::log!(
-                            "in-game-tv: bound TV/companion streamed out or changed (model={:#x}), re-acquiring",
+                            "in-game-tv: TV disconnected (model={:#x}, reason={reason}) — arming stationary re-acquire",
                             mh
                         );
                         self.binding = None;
@@ -1908,6 +1981,7 @@ impl TvState {
                         self.last_logged_bind_sig = (0, 0, 0);
                         self.last_scan_ms = 0;
                         self.last_scan_pos = None;
+                        self.rebind_retry_until_ms = now.saturating_add(REBIND_RETRY_WINDOW_MS);
                     }
                     BindingHealth::SlotsOverwritten => {
                         if tv_front_img != 0 && b.update_image_ex(tv_front_img, true) {
@@ -1915,15 +1989,20 @@ impl TvState {
                             self.last_uploaded_gen = None;
                             force_reassert_slots = true;
                             viper::log!(
-                                "in-game-tv: game overwrote TV shader slot (model={:#x}) — auto-restored live feed",
+                                "in-game-tv: game overwrote TV shader slot (model={:#x}, reason={reason}) — auto-restored live feed",
                                 b.candidate.model_hash
                             );
                         } else {
+                            viper::log!(
+                                "in-game-tv: TV slot restore failed (model={:#x}, reason={reason}) — arming stationary re-acquire",
+                                b.candidate.model_hash
+                            );
                             self.binding = None;
                             self.manual_lock = false;
                             self.last_logged_bind_sig = (0, 0, 0);
                             self.last_scan_ms = 0;
                             self.last_scan_pos = None;
+                            self.rebind_retry_until_ms = now.saturating_add(REBIND_RETRY_WINDOW_MS);
                         }
                     }
                     BindingHealth::Intact => {}
@@ -1933,21 +2012,27 @@ impl TvState {
         if self.cfg.auto_lock && !self.manual_lock {
             match self.locked_tv_candidate() {
                 None => {
-                    // Only scan outdoors/in empty rooms every 3.5 s AND only after moving >= 4 m!
-                    if should_run_ambient_tv_scan(
-                        now,
-                        self.last_scan_ms,
-                        self.last_scan_pos,
-                        ppos,
-                        false,
-                    ) {
+                    // During a post-disconnect recovery burst (`rebind_retry_until_ms`), retry
+                    // every 450 ms WITHOUT requiring 4 m of player movement! Otherwise throttle
+                    // ambient empty-room scans to every 3.5 s + >= 4 m movement.
+                    let retry_due =
+                        should_run_rebind_retry(now, self.last_scan_ms, self.rebind_retry_until_ms);
+                    if retry_due
+                        || should_run_ambient_tv_scan(
+                            now,
+                            self.last_scan_ms,
+                            self.last_scan_pos,
+                            ppos,
+                            false,
+                        )
+                    {
                         self.last_scan_ms = now;
                         let _ = self.auto_lock_best_nearby(g);
                     }
                 }
                 Some(cand) => {
                     let dist = ppos.distance(cand.world_center);
-                    let far = dist > 16.0;
+                    let far = dist > 10.0;
                     let confirmed = cand.is_confirmed_tv();
                     let is_world_shader = self.binding.is_some();
                     let comp_slots = self
@@ -2043,19 +2128,39 @@ impl TvState {
         let cam = g.rendered_camera();
         let tv_front_now = self.active_tv_front_image();
         if let Some(b) = self.binding.as_mut() {
+            let was_blanked = b.is_backface_blanked();
             let want_blank = self.cfg.hide_back_of_tv
                 && should_blank_back_of_tv(
                     cam.position,
                     b.candidate.world_center,
                     self.resolved_front_normal,
-                    b.is_backface_blanked(),
+                    was_blanked,
                 );
+            if want_blank != was_blanked {
+                let plane_dot = (cam.position.x - b.candidate.world_center.x)
+                    * self.resolved_front_normal.x
+                    + (cam.position.y - b.candidate.world_center.y)
+                        * self.resolved_front_normal.y;
+                viper::log!(
+                    "in-game-tv: back-of-tv guard model={:#x} blanked={} (plane_dot={:.2}m, front_n=({:.2},{:.2}), reason=back_of_tv)",
+                    b.candidate.model_hash,
+                    want_blank,
+                    plane_dot,
+                    self.resolved_front_normal.x,
+                    self.resolved_front_normal.y
+                );
+            }
             if !b.set_backface_blanked(want_blank, tv_front_now) {
+                viper::log!(
+                    "in-game-tv: back-of-tv swap lost entity (model={:#x}, reason=invalid_entity) — arming stationary re-acquire",
+                    b.candidate.model_hash
+                );
                 self.binding = None;
                 self.manual_lock = false;
                 self.last_logged_bind_sig = (0, 0, 0);
                 self.last_scan_ms = 0;
                 self.last_scan_pos = None;
+                self.rebind_retry_until_ms = now.saturating_add(REBIND_RETRY_WINDOW_MS);
             }
         }
 
@@ -2744,7 +2849,7 @@ impl TvMenu {
                 Row::toggle("Auto Power On at Launch", s.cfg.auto_power_on)
                     .description("Automatically power the TV on when GTA VI loads (OFF by default for 0 FPS overhead)."),
                 Row::toggle("Focus Theater 2D Overlay", s.cfg.focus_theater_overlay)
-                    .description("Opt-in (OFF by default): when PiP is enabled, expand PiP to an 88% 2D Theater overlay in Focus Mode. Never shows when PiP is Off!"),
+                    .description("Default ON when PiP is active: Focus zooms the PiP into an 88% Theater view instead of the 3D TV. Never shows when PiP is Off!"),
             ],
         )
     }
@@ -4684,7 +4789,7 @@ mod tests {
         // RenderMode defaults to WorldShader (true 3D TV model, NEVER floating on HUD or covering
         // the 3D TV on Focus Mode!), and migrates legacy `"crisp"` & `"focus_crisp"` -> WorldShader.
         assert_eq!(TvConfig::default().render_mode, TvRenderMode::WorldShader);
-        assert!(!TvConfig::default().focus_theater_overlay);
+        assert!(TvConfig::default().focus_theater_overlay);
         assert!(TvConfig::default().hide_back_of_tv);
         assert_eq!(TvRenderMode::parse("shader"), TvRenderMode::WorldShader);
         assert_eq!(TvRenderMode::parse("crisp"), TvRenderMode::WorldShader);
@@ -5057,10 +5162,12 @@ mod tests {
     fn focus_mode_with_pip_off_and_default_config_never_shows_2d_overlay() {
         use gpu_tex::compute_pip_display_rect_for_stage;
 
-        // Default config has PiP OFF and opt-in Focus Theater 2D Overlay OFF.
+        // Default config has PiP OFF and `focus_theater_overlay == true` so:
+        // - PiP OFF -> Focus zooms the real 3D TV with ZERO 2D overlay!
+        // - PiP ON  -> Focus automatically zooms the PiP into Focus Theater (not the 3D TV)!
         let cfg = TvConfig::default();
         assert_eq!(cfg.pip, PipMode::Off);
-        assert!(!cfg.focus_theater_overlay);
+        assert!(cfg.focus_theater_overlay);
         assert_eq!(cfg.render_mode, TvRenderMode::WorldShader);
 
         // Entering Focus Mode with default config + PiP OFF produces ZERO 2D PiP / Theater /
@@ -5072,13 +5179,10 @@ mod tests {
         );
         assert!(!should_show_focus_crisp_overlay(cfg.render_mode, true, false, true));
 
-        // Even if `focus_theater_overlay = true` OR a stale legacy `render_mode = "focus_crisp"`
-        // was saved, PiP OFF STILL produces ZERO 2D overlay on Focus Mode!
+        // Even with a stale legacy `render_mode = "focus_crisp"`, PiP OFF STILL produces ZERO 2D
+        // overlay on Focus Mode!
+        assert!(!focus_uses_pip_zoom(PipMode::Off, false));
         assert!(!focus_uses_pip_zoom(PipMode::Off, true));
-        assert_eq!(
-            compute_pip_display_rect_for_stage(PipMode::Off, 1.0, 3840.0, 2160.0, 16.0 / 9.0),
-            None
-        );
         assert!(!should_show_focus_crisp_overlay(
             TvRenderMode::parse("focus_crisp"),
             true,
@@ -5086,8 +5190,8 @@ mod tests {
             true
         ));
 
-        // Even with PiP enabled, Focus Mode stays on the 3D TV unless `focus_theater_overlay` is
-        // explicitly opted in!
+        // With ANY of the 5 PiP positions enabled, Focus Mode zooms on the PiP by default
+        // (and users can still opt out via `focus_theater_overlay = false`)!
         for pip in [
             PipMode::TopLeft,
             PipMode::TopRight,
@@ -5096,13 +5200,105 @@ mod tests {
             PipMode::Center,
         ] {
             assert!(
-                !focus_uses_pip_zoom(pip, false),
-                "PiP {pip:?} must NOT expand into 2D Theater overlay without opt-in"
+                focus_uses_pip_zoom(pip, cfg.focus_theater_overlay),
+                "PiP {pip:?} must zoom into Focus Theater by default when PiP is selected"
             );
             assert!(
-                focus_uses_pip_zoom(pip, true),
-                "PiP {pip:?} expands to 2D Theater overlay ONLY when opted in"
+                !focus_uses_pip_zoom(pip, false),
+                "disabling focus_theater_overlay must allow 3D TV focus even with PiP {pip:?}"
             );
         }
+    }
+
+    #[test]
+    fn non_jason_leonida_tvs_calibrate_front_across_all_4_axes_and_reacquire_without_disconnect() {
+        use tv_target::{
+            model_has_verified_canonical_front, should_upgrade_or_rebind_tv_with_dist,
+        };
+
+        // 1. Only verified known TVs skip viewer-side front calibration; arbitrary Leonida TVs
+        //    always calibrate to the viewer's side across all 4 horizontal local axes (+X,-X,+Y,-Y)!
+        assert!(model_has_verified_canonical_front(MODEL_JASON_LIVING_ROOM_TV, true));
+        assert!(!model_has_verified_canonical_front(0xABCD_1234_5678_9000, true));
+
+        let tv = Vec3::new(500.0, -1200.0, 12.0);
+        let axes = [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+        ];
+        for raw_axis in axes {
+            // Viewer standing 2 m on the OPPOSITE side of `raw_axis` (i.e. looking at the real
+            // front of a TV whose local mesh axis was authored inverted!).
+            let viewer_in_front = Vec3::new(tv.x - raw_axis.x * 2.0, tv.y - raw_axis.y * 2.0, tv.z);
+            let viewer_behind = Vec3::new(tv.x + raw_axis.x * 1.5, tv.y + raw_axis.y * 1.5, tv.z);
+            let resolved = resolve_tv_front_normal(
+                raw_axis,
+                false, // non-Jason Leonida TV
+                false,
+                tv,
+                Some(viewer_in_front),
+                FocusClearance::default(),
+            );
+            // Standing in front MUST stay visible (never blanked by BackOfTvGuard!); walking
+            // behind MUST cleanly blank!
+            assert!(
+                !should_blank_back_of_tv(viewer_in_front, tv, resolved, false),
+                "viewer in front of non-Jason TV (raw={raw_axis:?}) must NEVER be blanked"
+            );
+            assert!(
+                should_blank_back_of_tv(viewer_behind, tv, resolved, false),
+                "viewer behind non-Jason TV (raw={raw_axis:?}) must cleanly blank"
+            );
+        }
+
+        // 2. Stationary rebind retry: after a TV drawable/streaming hiccup (`NeedsRebind`),
+        //    re-acquire retries every 450 ms for 6 s WITHOUT needing 4 m of player movement!
+        let retry_until = 10_000 + REBIND_RETRY_WINDOW_MS;
+        assert!(should_run_rebind_retry(10_000, 0, retry_until));
+        assert!(!should_run_rebind_retry(10_200, 10_000, retry_until));
+        assert!(should_run_rebind_retry(10_450, 10_000, retry_until));
+        assert!(!should_run_rebind_retry(retry_until, 10_000, retry_until));
+
+        // 3. Multi-area TV switching & out-of-range release:
+        //    Walking > 18 m away releases the old TV cleanly; walking from Jason's TV (frozen high
+        //    score 368.9, now 15 m away) up to a motel/bar TV (score 210.0, 2 m away) MUST switch!
+        assert!(!should_release_distant_tv(14.0));
+        assert!(!should_release_distant_tv(18.0));
+        assert!(should_release_distant_tv(18.5));
+        assert!(should_upgrade_or_rebind_tv_with_dist(
+            0x1000,
+            0x2000,
+            true,
+            368.9,
+            15.0,
+            None,
+            0,
+            BindingHealth::Intact,
+            0x3000,
+            0x4000,
+            true,
+            210.0,
+            2.0,
+            None,
+        ));
+        // Walking across a multi-TV club (9 m from TV A, standing 2 m in front of TV B) switches!
+        assert!(should_upgrade_or_rebind_tv_with_dist(
+            0x1000,
+            0x2000,
+            true,
+            280.0,
+            9.0,
+            None,
+            0,
+            BindingHealth::Intact,
+            0x3000,
+            0x4000,
+            false,
+            190.0,
+            2.0,
+            None,
+        ));
     }
 }
