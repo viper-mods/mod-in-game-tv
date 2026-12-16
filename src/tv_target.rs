@@ -7,14 +7,17 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use viper::camera::CameraView;
 use viper::native_mesh::{
     instance_get_texture_view, plausible, shader_set_texture_by_slot, shader_var_slot,
     streaming_tex_ref_addref, streaming_tex_ref_release, HASH_ALT_DIFFUSE,
 };
 use viper::native_vehicle::{is_readable, shader_group_shaders};
+use viper::textures::ImageRect;
 use viper::Vec3;
 use viper_rt::engine;
 use viper_rt::layout::game::{self as g, native_mesh as nm, pool as po};
+use viper_rt::math;
 
 /// RAGE9 entity type pools scanned for TV props & emissive screen overlays.
 pub const POOL_BUILDING: u8 = g::entity_type::BUILDING; // 1
@@ -246,6 +249,318 @@ impl TvCandidate {
             self.shader_count
         )
     }
+}
+
+/// How the live video feed is displayed on an in-world TV prop.
+///
+/// - [`Self::CrispScreen`] (default): renders the live `SgaImage` post-TAA onto the exact 3D-projected
+///   front bezel of the locked TV prop with strict back-face culling and wall occlusion — **zero**
+///   TAA/DLSS temporal ghosting, **full vivid brightness** matching PiP, **front-of-TV only**, and
+///   works even while GTA VI's vanilla in-game TV is turned OFF!
+/// - [`Self::WorldShader`]: binds the `SgaImage` directly onto the TV prop's RAGE9 PBR material
+///   (`Shader #2 of 7` on Jason's TV) for full 3D oblique perspective & in-world reflections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TvRenderMode {
+    #[default]
+    CrispScreen,
+    WorldShader,
+}
+
+impl TvRenderMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CrispScreen => "Crisp Front Screen (Zero Ghosting)",
+            Self::WorldShader => "World Shader (PBR Prop)",
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::CrispScreen => "crisp",
+            Self::WorldShader => "shader",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "shader" | "world_shader" | "pbr" | "prop" => Self::WorldShader,
+            _ => Self::CrispScreen,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::CrispScreen => Self::WorldShader,
+            Self::WorldShader => Self::CrispScreen,
+        }
+    }
+}
+
+/// Minimum `dot(normalize(cam - tv_front), front_normal)` required to display the post-TAA Crisp
+/// Front Screen. Strictly rejects any camera behind the TV (`dot <= 0`, zero back-of-TV bleed!)
+/// as well as extreme >65° grazing side angles where an axis-aligned UI rect diverges from the
+/// perspective trapezoid.
+pub const TV_SCREEN_MIN_FACING_DOT: f32 = 0.42;
+/// Forward offset (m) placing the projected screen plane 2 cm cleanly in front of the TV glass.
+pub const TV_FRONT_PLANE_OFFSET_M: f32 = 0.02;
+/// Minimum projected size (UI pixels on 1920x1080) to show the Crisp Front Screen.
+pub const TV_SCREEN_MIN_PX_W: f32 = 28.0;
+pub const TV_SCREEN_MIN_PX_H: f32 = 16.0;
+/// Pixel deadzone used by [`stabilize_projected_rect`] so sub-pixel camera breathing never causes
+/// Scaleform `ImageLayer` to reload `Loader` while standing still or in Focus Mode.
+pub const TV_SCREEN_JITTER_DEADZONE_PX: f32 = 1.5;
+
+/// Resolves the unit horizontal front-screen normal for a TV prop, honoring `flip_side`.
+pub fn effective_front_normal(screen_normal: Vec3, flip_side: bool) -> Vec3 {
+    let mut nx = screen_normal.x;
+    let mut ny = screen_normal.y;
+    let len = viper::glb::sqrt_f32(nx * nx + ny * ny);
+    if len > 1e-4 {
+        nx /= len;
+        ny /= len;
+    } else {
+        nx = 0.0;
+        ny = 1.0;
+    }
+    if flip_side {
+        Vec3::new(-nx, -ny, 0.0)
+    } else {
+        Vec3::new(nx, ny, 0.0)
+    }
+}
+
+/// Computes `(front_center, [top_left, top_right, bottom_left, bottom_right])` of the active 16:9
+/// display glass inset cleanly inside the TV prop's outer bezel & above its stand foot.
+pub fn tv_front_bezel_corners(
+    world_center: Vec3,
+    front_normal: Vec3,
+    width_m: f32,
+    height_m: f32,
+) -> (Vec3, [Vec3; 4]) {
+    let n = effective_front_normal(front_normal, false);
+    // Horizontal screen-right axis from a viewer facing `-n` (i.e. looking at the front screen):
+    // `right = cross(up, n)` = `(-n.y, n.x, 0)` -> when `n = (+1, 0, 0)`, viewer looks `-X`,
+    // viewer's right is `+Y`, and `(-0, +1, 0) = +Y`!
+    let right = Vec3::new(-n.y, n.x, 0.0);
+    let up = Vec3::new(0.0, 0.0, 1.0);
+
+    // Inset inside outer plastic bezel (92% width) and above bottom stand (84% height, +4% Z lift),
+    // clamped cleanly to 16:9 active panel proportions (e.g. Jason's 1.25x0.77m TV -> 1.15x0.647m).
+    let raw_w = (width_m * 0.92).max(0.20);
+    let raw_h = (height_m * 0.84).max(0.12);
+    let panel_h = raw_h.min(raw_w * (9.0 / 16.0));
+    let panel_w = raw_w.min(panel_h * (16.0 / 9.0));
+    let hw = panel_w * 0.5;
+    let hh = panel_h * 0.5;
+    let z_lift = height_m * 0.04;
+
+    let front_center = Vec3::new(
+        world_center.x + n.x * TV_FRONT_PLANE_OFFSET_M,
+        world_center.y + n.y * TV_FRONT_PLANE_OFFSET_M,
+        world_center.z + z_lift,
+    );
+    let corner = |sx: f32, sz: f32| {
+        Vec3::new(
+            front_center.x + right.x * sx,
+            front_center.y + right.y * sx,
+            front_center.z + up.z * sz,
+        )
+    };
+    let corners = [
+        corner(-hw, hh),  // TL
+        corner(hw, hh),   // TR
+        corner(-hw, -hh), // BL
+        corner(hw, -hh),  // BR
+    ];
+    (front_center, corners)
+}
+
+/// Projects a 3D world point `p` into UI stage coordinates (`1920 × 1080`, top-left origin) using
+/// the active rendered camera view (matching VIper's verified `speech::render` projection).
+pub fn project_world_point(
+    cam: CameraView,
+    p: Vec3,
+    ui_w: f32,
+    ui_h: f32,
+) -> Option<(f32, f32, f32)> {
+    let [right, fwd, up] = math::basis_of(cam.rotation);
+    let fov = if cam.fov.is_finite() && cam.fov > 1.0 && cam.fov < 170.0 {
+        cam.fov
+    } else {
+        50.0
+    };
+    let f = math::forward((fov * 0.5).to_radians());
+    let tan_v = if f.y.abs() > 1e-4 {
+        (f.x / f.y).abs()
+    } else {
+        0.4663
+    };
+    let tan_h = tan_v * (ui_w / ui_h);
+    let d = Vec3::new(
+        p.x - cam.position.x,
+        p.y - cam.position.y,
+        p.z - cam.position.z,
+    );
+    let depth = d.dot(fwd);
+    if !depth.is_finite() || depth <= 0.20 {
+        return None;
+    }
+    let nx = d.dot(right) / (depth * tan_h);
+    let ny = d.dot(up) / (depth * tan_v);
+    if !nx.is_finite() || !ny.is_finite() {
+        return None;
+    }
+    Some(((0.5 + 0.5 * nx) * ui_w, (0.5 - 0.5 * ny) * ui_h, depth))
+}
+
+/// Pure raycast occlusion check: returns `true` when a static `Hits::MAP` wall/door/floor hit
+/// lies cleanly between `cam_pos` and `target_pos` (ignoring hits within 20 cm of the TV itself!).
+pub fn is_raycast_occluded(cam_pos: Vec3, target_pos: Vec3, hit_pos: Option<Vec3>) -> bool {
+    let Some(hit) = hit_pos else {
+        return false;
+    };
+    let target_dist = cam_pos.distance(target_pos);
+    let hit_dist = cam_pos.distance(hit);
+    target_dist.is_finite() && hit_dist.is_finite() && hit_dist + 0.22 < target_dist
+}
+
+/// Projects the locked TV's front bezel into a post-TAA `1920 × 1080` [`ImageRect`] (pure & host
+/// unit-testable!).
+///
+/// Enforces:
+/// 1. **Strict front-side back-face culling** (`dot(to_cam, front_normal) >= TV_SCREEN_MIN_FACING_DOT`
+///    — NEVER appears on the back of the TV!).
+/// 2. **Occlusion gating** (returns `None` when `occluded == true`).
+/// 3. **Inscribed average-edge rect** (`left = (TL+BL)/2`, `right = (TR+BR)/2`, `top = (TL+TR)/2`,
+///    `bottom = (BL+BR)/2`) so Focus Mode & straight-on viewing fit the bezel down to 1 px and mild
+///    side angles foreshorten cleanly inside the TV frame without ballooning past the edges!
+#[allow(clippy::too_many_arguments)]
+pub fn project_tv_front_screen(
+    cam: CameraView,
+    world_center: Vec3,
+    screen_normal: Vec3,
+    flip_side: bool,
+    width_m: f32,
+    height_m: f32,
+    occluded: bool,
+) -> Option<ImageRect> {
+    if occluded {
+        return None;
+    }
+    let front_normal = effective_front_normal(screen_normal, flip_side);
+    let (front_center, corners) =
+        tv_front_bezel_corners(world_center, front_normal, width_m, height_m);
+
+    // 1. Strict front-side back-face cull + grazing-angle cutoff.
+    let to_cam = Vec3::new(
+        cam.position.x - front_center.x,
+        cam.position.y - front_center.y,
+        cam.position.z - front_center.z,
+    );
+    let dist = viper::glb::sqrt_f32(
+        to_cam.x * to_cam.x + to_cam.y * to_cam.y + to_cam.z * to_cam.z,
+    );
+    if !dist.is_finite() || dist <= 0.20 {
+        return None;
+    }
+    let facing_dot = (to_cam.x * front_normal.x + to_cam.y * front_normal.y) / dist;
+    if facing_dot < TV_SCREEN_MIN_FACING_DOT {
+        return None;
+    }
+
+    // 2. Project all 4 front-bezel corners into 1920x1080 UI space.
+    const UI_W: f32 = 1920.0;
+    const UI_H: f32 = 1080.0;
+    let p_tl = project_world_point(cam, corners[0], UI_W, UI_H)?;
+    let p_tr = project_world_point(cam, corners[1], UI_W, UI_H)?;
+    let p_bl = project_world_point(cam, corners[2], UI_W, UI_H)?;
+    let p_br = project_world_point(cam, corners[3], UI_W, UI_H)?;
+
+    let left_raw = (p_tl.0 + p_bl.0) * 0.5;
+    let right_raw = (p_tr.0 + p_br.0) * 0.5;
+    let top_raw = (p_tl.1 + p_tr.1) * 0.5;
+    let bottom_raw = (p_bl.1 + p_br.1) * 0.5;
+
+    let x0 = left_raw.min(right_raw);
+    let x1 = left_raw.max(right_raw);
+    let y0 = top_raw.min(bottom_raw);
+    let y1 = top_raw.max(bottom_raw);
+
+    // Reject completely off-screen or absurdly huge/clipped projections.
+    if x1 <= 0.0 || x0 >= UI_W || y1 <= 0.0 || y0 >= UI_H {
+        return None;
+    }
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if !w.is_finite()
+        || !h.is_finite()
+        || w < TV_SCREEN_MIN_PX_W
+        || h < TV_SCREEN_MIN_PX_H
+        || w > UI_W * 1.15
+        || h > UI_H * 1.15
+    {
+        return None;
+    }
+    Some(ImageRect {
+        x: x0,
+        y: y0,
+        width: w,
+        height: h,
+    })
+}
+
+/// Quantizes `next` to integer stage pixels and suppresses sub-1.5 px camera-breathing jitter
+/// against `prev` so Scaleform `ImageLayer` stays mounted with zero flicker when standing still.
+pub fn stabilize_projected_rect(prev: Option<ImageRect>, next: ImageRect) -> ImageRect {
+    let round_f = |v: f32| -> f32 {
+        if v >= 0.0 {
+            (v + 0.5) as i32 as f32
+        } else {
+            (v - 0.5) as i32 as f32
+        }
+    };
+    let q = ImageRect {
+        x: round_f(next.x),
+        y: round_f(next.y),
+        width: round_f(next.width).max(1.0),
+        height: round_f(next.height).max(1.0),
+    };
+    if let Some(p) = prev {
+        if (p.x - q.x).abs() <= TV_SCREEN_JITTER_DEADZONE_PX
+            && (p.y - q.y).abs() <= TV_SCREEN_JITTER_DEADZONE_PX
+            && (p.width - q.width).abs() <= TV_SCREEN_JITTER_DEADZONE_PX
+            && (p.height - q.height).abs() <= TV_SCREEN_JITTER_DEADZONE_PX
+        {
+            return p;
+        }
+    }
+    q
+}
+
+/// Pure helper: returns `true` when `WorldShader` mode should also bind a co-located `T10`
+/// emissive companion alongside the main TV prop. On `Jason TV #868e` (`0x5e8929157760868e`) in
+/// `AutoScreen`, binding `Shader #2 of 7` (`sh[2]`) alone already drives the front screen — skipping
+/// redundant `T10` binding avoids double-rendering overhead & back-side glow artifacts!
+pub const fn should_bind_companion_in_world_shader(
+    model_hash: u64,
+    target: ShaderTarget,
+    main_slots_bound: usize,
+) -> bool {
+    !(model_hash == MODEL_JASON_LIVING_ROOM_TV
+        && matches!(target, ShaderTarget::AutoScreen)
+        && main_slots_bound > 0)
+}
+
+/// O(1) liveness check for a locked [`TvCandidate`] (used in `CrispScreen` mode without touching
+/// any prop shaders!).
+pub fn candidate_still_alive(cand: &TvCandidate) -> bool {
+    entity_still_matches(
+        cand.entity_ptr,
+        cand.pool_type,
+        cand.model_hash,
+        cand.drawable,
+        cand.shader_group,
+    )
 }
 
 /// Which shaders on the locked TV prop receive the live video feed.
@@ -480,9 +795,12 @@ impl ActiveTvBinding {
             &mut saved,
         );
 
-        // 2. Bind any co-located T10 emissive screen companion (e.g., Jason's TV glow/video screen).
+        // 2. Bind any co-located T10 emissive screen companion ONLY when needed (skipped on
+        //    Jason TV #868e in AutoScreen once `sh[2]` bound cleanly to avoid double-rendering!).
         let before_comp = saved.len();
-        if has_live_companion {
+        if has_live_companion
+            && should_bind_companion_in_world_shader(cand.model_hash, target, before_comp)
+        {
             if let Some(comp) = cand.companion.as_ref() {
                 bind_entity_shaders(
                     comp.entity_ptr,
