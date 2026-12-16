@@ -35,14 +35,14 @@ use viper_rt::pad;
 use viper_rt::sys;
 use viper_rt::win32;
 
-use capture::{CapturedFrame, WindowCapturer, WindowEntry};
+use capture::{CaptureMethod, CapturedFrame, WindowCapturer, WindowEntry};
 use channels::BroadcastChannel;
 use gpu_tex::{AspectMode, BlitParams, PipMode, Resolution, TvGpuSurface};
 use media::{MediaKind, MediaLibrary};
 use tv_target::{
-    compute_focus_camera_with_clearance, desired_focus_distance, scan_nearby_tvs,
-    should_upgrade_or_rebind_tv, ActiveTvBinding, BindingHealth, FocusClearance, SafehouseSpot,
-    ShaderTarget, TvCandidate, FOCUS_WALL_MARGIN_M, POOL_BUILDING, SAFEHOUSE_SPOTS,
+    compute_focus_camera_with_clearance, desired_focus_distance, find_companion_for_tv,
+    scan_nearby_tvs, should_upgrade_or_rebind_tv, ActiveTvBinding, BindingHealth, FocusClearance,
+    SafehouseSpot, ShaderTarget, TvCandidate, FOCUS_WALL_MARGIN_M, POOL_BUILDING, SAFEHOUSE_SPOTS,
 };
 use vsrf::{VsrfConsumer, VsrfFrame};
 
@@ -286,6 +286,26 @@ pub fn should_show_capture_standby(
     disconnected_since_ms.is_some_and(|t0| now_ms.saturating_sub(t0) >= 3000)
 }
 
+/// Pure scan-mode selector: when ALREADY locked onto a nearby confirmed TV (`Jason TV #868e`,
+/// etc.) with `companion_slots == 0`, use a fast `< 2 ms` `T10`-only companion probe instead of a
+/// heavy full `T4`+`T12` world scan (prevents recurring 1-second scan stalls while locked!).
+pub const fn should_poll_companion_only(
+    is_confirmed_tv: bool,
+    companion_slots: usize,
+    is_far: bool,
+) -> bool {
+    is_confirmed_tv && companion_slots == 0 && !is_far
+}
+
+/// Pure log-dedup predicate: logs a bind summary whenever `model_hash`, `slots_bound`, OR
+/// `companion_slots` changes (so `T10` companion upgrades `0 -> N` are always visible in logs).
+pub const fn should_log_binding_change(
+    prev: (u64, usize, usize),
+    cur: (u64, usize, usize),
+) -> bool {
+    prev.0 != cur.0 || prev.1 != cur.1 || prev.2 != cur.2
+}
+
 /// Active video source for the TV.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TvSource {
@@ -498,13 +518,15 @@ struct TvState {
     last_focus_hint_ms: u64,
     last_frame_ms: u64,
     last_scan_ms: u64,
+    last_companion_probe_ms: u64,
     last_alive_check_ms: u64,
     last_window_scan_ms: u64,
     in_world_since_ms: Option<u64>,
     first_scan_logged: bool,
     picture_dirty: bool,
     tick_started: bool,
-    last_logged_model: u64,
+    last_logged_bind_sig: (u64, usize, usize),
+    last_logged_cap_method: CaptureMethod,
     manual_lock: bool,
 }
 
@@ -541,13 +563,15 @@ impl TvState {
             last_focus_hint_ms: 0,
             last_frame_ms: 0,
             last_scan_ms: 0,
+            last_companion_probe_ms: 0,
             last_alive_check_ms: 0,
             last_window_scan_ms: 0,
             in_world_since_ms: None,
             first_scan_logged: false,
             picture_dirty: true,
             tick_started: false,
-            last_logged_model: 0,
+            last_logged_bind_sig: (0, 0, 0),
+            last_logged_cap_method: CaptureMethod::None,
             manual_lock: false,
         }
     }
@@ -712,9 +736,16 @@ impl TvState {
                 target = ShaderTarget::All;
             }
         }
+        let cand_model = cand.model_hash;
+        let cand_label = cand.short_label();
         if let Some(b) = ActiveTvBinding::bind(cand, target, img) {
-            if self.last_logged_model != b.candidate.model_hash {
-                self.last_logged_model = b.candidate.model_hash;
+            let bind_sig = (
+                b.candidate.model_hash,
+                b.bound_slot_count(),
+                b.companion_slot_count(),
+            );
+            if should_log_binding_change(self.last_logged_bind_sig, bind_sig) {
+                self.last_logged_bind_sig = bind_sig;
                 viper::log!(
                     "in-game-tv: locked onto {} (pool=T{}, model={:#x}, dist={:.2}m, wc=({:.2},{:.2},{:.2}), wex=({:.2}x{:.2}x{:.2}m), score={:.1}, shaders={}, slots_bound={}, companion_slots={})",
                     b.candidate.short_label(),
@@ -740,8 +771,39 @@ impl TvState {
             self.recovery.schedule_post_bind_verify(sys::now_ms());
             true
         } else {
+            viper::log!(
+                "in-game-tv: bind failed for {} (model={:#x}, target={:?}) — will retry",
+                cand_label,
+                cand_model,
+                target
+            );
+            self.last_logged_bind_sig = (0, 0, 0);
+            self.last_scan_ms = 0;
             false
         }
+    }
+
+    /// Ultra-fast `< 2 ms` probe for a newly spawned / streamed-in `T10` emissive screen companion
+    /// right next to the already-locked TV (skips `T4`/`T12` entity pool scans completely!).
+    fn try_attach_companion_to_locked_tv(&mut self, g: &Game<'_>) -> bool {
+        let Some(cur) = self.binding.as_ref() else {
+            return false;
+        };
+        let Some(comp) = find_companion_for_tv(cur.candidate.world_center) else {
+            return false;
+        };
+        let cur_comp = cur
+            .candidate
+            .companion
+            .as_ref()
+            .map(|c| (c.entity_ptr, c.shader_group));
+        if cur.companion_slot_count() > 0 && cur_comp == Some((comp.entity_ptr, comp.shader_group)) {
+            return false;
+        }
+        let mut upgraded = cur.candidate.clone();
+        upgraded.companion = Some(comp);
+        upgraded.has_emissive_companion = true;
+        self.bind_candidate(g, upgraded)
     }
 
     fn lock_best_nearby(&mut self, g: &Game<'_>) -> bool {
@@ -1235,14 +1297,33 @@ impl TvState {
             .recovery
             .on_foreground(capture::is_game_foreground(), now);
         if focus_tr == FocusTransition::RegainedFocus {
+            let st = self.capturer.stats();
+            let (b_model, b_slots, b_comp) = self
+                .binding
+                .as_ref()
+                .map(|b| (b.candidate.model_hash, b.bound_slot_count(), b.companion_slot_count()))
+                .unwrap_or((0, 0, 0));
             viper::log!(
-                "in-game-tv: game regained focus (Alt-Tab back) — refreshing capture & TV shaders"
+                "in-game-tv: game regained focus (Alt-Tab back) — binding={:#x} (slots={}, comp={}) cap_seq={} method={} black_held={} unresp={} alive={}",
+                b_model,
+                b_slots,
+                b_comp,
+                st.published_frames,
+                st.method.name(),
+                st.black_held,
+                st.unresponsive_skips,
+                self.capturer.target_alive()
             );
             self.capturer.request_surface_reset();
             if self.cfg.source == TvSource::Capture
                 && (!self.capturer.is_capturing() || !self.capturer.target_alive())
             {
                 self.request_window_scan_async(now);
+            }
+            if self.binding.is_none() {
+                self.manual_lock = false;
+                self.last_scan_ms = 0;
+                let _ = self.auto_lock_best_nearby(g);
             }
         }
 
@@ -1254,7 +1335,7 @@ impl TvState {
             force_reassert_slots = true;
             let front = self.surface.front_image();
             let mut need_rebind = self.binding.is_none();
-            let mut missing_companion = false;
+            let mut probe_companion_only = false;
             if let Some(b) = self.binding.as_mut() {
                 match b.check_health() {
                     BindingHealth::NeedsRebind => {
@@ -1264,24 +1345,27 @@ impl TvState {
                         );
                         self.binding = None;
                         self.manual_lock = false;
-                        self.last_logged_model = 0;
+                        self.last_logged_bind_sig = (0, 0, 0);
                         need_rebind = true;
                     }
                     BindingHealth::SlotsOverwritten | BindingHealth::Intact => {
                         if front != 0 && !b.update_image_ex(front, true) {
                             self.binding = None;
                             self.manual_lock = false;
-                            self.last_logged_model = 0;
+                            self.last_logged_bind_sig = (0, 0, 0);
                             need_rebind = true;
                         } else if b.companion_slot_count() == 0 {
-                            missing_companion = true;
+                            probe_companion_only = b.candidate.is_confirmed_tv();
                         }
                     }
                 }
             }
-            if (need_rebind || missing_companion) && self.cfg.auto_lock {
+            if need_rebind && self.cfg.auto_lock {
                 self.last_scan_ms = now;
                 let _ = self.auto_lock_best_nearby(g);
+            } else if probe_companion_only {
+                self.last_companion_probe_ms = now;
+                let _ = self.try_attach_companion_to_locked_tv(g);
             }
         }
 
@@ -1299,7 +1383,7 @@ impl TvState {
                         );
                         self.binding = None;
                         self.manual_lock = false;
-                        self.last_logged_model = 0;
+                        self.last_logged_bind_sig = (0, 0, 0);
                         self.last_scan_ms = 0;
                     }
                     BindingHealth::SlotsOverwritten => {
@@ -1314,7 +1398,7 @@ impl TvState {
                         } else {
                             self.binding = None;
                             self.manual_lock = false;
-                            self.last_logged_model = 0;
+                            self.last_logged_bind_sig = (0, 0, 0);
                             self.last_scan_ms = 0;
                         }
                     }
@@ -1323,24 +1407,32 @@ impl TvState {
             }
         }
         if self.cfg.auto_lock && !self.manual_lock {
-            let need_scan = match self.binding.as_ref() {
-                None => now.saturating_sub(self.last_scan_ms) >= 1500,
+            match self.binding.as_ref() {
+                None => {
+                    if now.saturating_sub(self.last_scan_ms) >= 1500 {
+                        self.last_scan_ms = now;
+                        let _ = self.auto_lock_best_nearby(g);
+                    }
+                }
                 Some(b) => {
                     let far = g
                         .player()
                         .ok()
                         .and_then(|p| p.position().ok())
                         .is_some_and(|p| p.distance(b.candidate.world_center) > 16.0);
-                    let wait_companion = b.companion_slot_count() == 0
-                        && now.saturating_sub(self.last_scan_ms) >= 2500;
-                    wait_companion
-                        || ((!b.candidate.is_confirmed_tv() || far)
-                            && now.saturating_sub(self.last_scan_ms) >= 5000)
+                    let confirmed = b.candidate.is_confirmed_tv();
+                    let comp_slots = b.companion_slot_count();
+                    if should_poll_companion_only(confirmed, comp_slots, far) {
+                        // Already locked onto a confirmed TV: use fast <2ms T10-only companion probe!
+                        if now.saturating_sub(self.last_companion_probe_ms) >= 2500 {
+                            self.last_companion_probe_ms = now;
+                            let _ = self.try_attach_companion_to_locked_tv(g);
+                        }
+                    } else if (!confirmed || far) && now.saturating_sub(self.last_scan_ms) >= 5000 {
+                        self.last_scan_ms = now;
+                        let _ = self.auto_lock_best_nearby(g);
+                    }
                 }
-            };
-            if need_scan {
-                self.last_scan_ms = now;
-                let _ = self.auto_lock_best_nearby(g);
             }
         }
 
@@ -1372,14 +1464,33 @@ impl TvState {
                     self.last_capture_seq = self.capture_frame.seq;
                     self.last_capture_rx_ms = now;
                     self.capture_disconnected_since_ms = None;
+                    let st = self.capturer.stats();
+                    if st.method != CaptureMethod::None && st.method != self.last_logged_cap_method {
+                        self.last_logged_cap_method = st.method;
+                        viper::log!(
+                            "in-game-tv: capture active via {} ({}x{}, seq={})",
+                            st.method.name(),
+                            self.capture_frame.width,
+                            self.capture_frame.height,
+                            self.capture_frame.seq
+                        );
+                    }
                 } else if self.capturer.is_capturing()
                     && self.recovery.is_foreground()
                     && self.last_capture_rx_ms != 0
                     && now.saturating_sub(self.last_capture_rx_ms) >= 2000
                     && now.saturating_sub(self.last_capture_kick_ms) >= 2500
                 {
-                    // Silent GDI/DWM capture stall after Alt-Tab: rebuild capture surfaces & rescan.
+                    // Silent GDI/DWM capture stall: rebuild capture surfaces & rescan.
                     self.last_capture_kick_ms = now;
+                    let st = self.capturer.stats();
+                    viper::log!(
+                        "in-game-tv: capture stall ({}ms since frame, method={}, black_held={}, unresp={}) — resetting surfaces",
+                        now.saturating_sub(self.last_capture_rx_ms),
+                        st.method.name(),
+                        st.black_held,
+                        st.unresponsive_skips
+                    );
                     self.capturer.request_surface_reset();
                     self.request_window_scan_async(now);
                 }
@@ -3072,13 +3183,13 @@ mod tests {
     }
 
     #[test]
-    fn black_frame_filter_holds_last_good_frame_across_alttab_glitches() {
+    fn black_frame_filter_never_times_out_to_black_over_live_emulator() {
         use capture::{is_frame_all_black, BlackFrameDecision, BlackFrameFilter};
 
         let black = vec![0u8; 64 * 36 * 4];
         assert!(is_frame_all_black(&black, 64, 36));
         let mut lit = black.clone();
-        // Paint a single bright pixel near the center so the 8x8 sample grid sees non-black content.
+        // Paint a bright region near the center so the 8x8 sample grid sees non-black content.
         for y in 12..24 {
             for x in 20..44 {
                 let off = (y * 64 + x) * 4;
@@ -3093,21 +3204,59 @@ mod tests {
         let mut filt = BlackFrameFilter::default();
         // Before any non-black frame arrives, allow frames through so startup never blocks.
         assert_eq!(filt.evaluate(true), BlackFrameDecision::Publish);
-        // Once a real frame is captured, transient Alt-Tab black frames are held!
+        // Once a real frame is captured, black frames NEVER time out to blank the TV — even
+        // across 200+ consecutive black frames! Periodic surface resets trigger every 15 frames.
         assert_eq!(filt.evaluate(false), BlackFrameDecision::Publish);
-        for i in 1..BlackFrameFilter::HOLD_LIMIT {
+        let mut reset_count = 0u32;
+        for i in 1..=200 {
             let dec = filt.evaluate(true);
-            if i == BlackFrameFilter::RESET_SURFACE_AT {
-                assert_eq!(dec, BlackFrameDecision::ResetSurfaceAndHold);
-            } else {
-                assert_eq!(dec, BlackFrameDecision::HoldLastGood);
+            assert_ne!(
+                dec,
+                BlackFrameDecision::Publish,
+                "must NEVER overwrite a live emulator with solid black at frame {i}"
+            );
+            if dec == BlackFrameDecision::ResetSurfaceAndHold {
+                reset_count += 1;
             }
         }
-        // Genuine prolonged black screen eventually publishes after grace limit.
-        assert_eq!(filt.evaluate(true), BlackFrameDecision::Publish);
-        // Next real frame resets consecutive counter cleanly.
+        assert!(reset_count >= 10, "expected periodic surface resets, got {reset_count}");
+        // Next real frame resets consecutive counter cleanly and publishes immediately.
         assert_eq!(filt.evaluate(false), BlackFrameDecision::Publish);
+        assert_eq!(filt.consecutive_black(), 0);
         assert_eq!(filt.evaluate(true), BlackFrameDecision::HoldLastGood);
+    }
+
+    #[test]
+    fn desktop_visible_capture_and_instance_table_and_companion_probe_helpers() {
+        use capture::{desktop_probe_points, desktop_visibility_hits_enough, CaptureMethod};
+        use tv_target::{instance_slot_addr, INSTANCE_DATA_TABLE_OFFSET};
+
+        // grcInstanceData texture table lives at *(data + 0x10), indexed by slot * 8.
+        assert_eq!(INSTANCE_DATA_TABLE_OFFSET, 0x10);
+        assert_eq!(instance_slot_addr(0, 3), None);
+        assert_eq!(instance_slot_addr(0x1_0000_0000, 5), Some(0x1_0000_0028));
+        assert_eq!(instance_slot_addr(usize::MAX - 4, 2), None);
+
+        // Desktop visible screen-rect capture requires >= 2 of 3 unoccluded interior points.
+        let pts = desktop_probe_points(800, 600);
+        assert_eq!(pts, [(400, 300), (200, 150), (600, 450)]);
+        assert!(!desktop_visibility_hits_enough(0));
+        assert!(!desktop_visibility_hits_enough(1));
+        assert!(desktop_visibility_hits_enough(2));
+        assert!(desktop_visibility_hits_enough(3));
+        assert_eq!(CaptureMethod::from_u8(3), CaptureMethod::DesktopBitBlt);
+
+        // Confirmed nearby TV with companion_slots == 0 uses lightweight T10-only companion probe
+        // instead of 1-second full T4+T12 world scans!
+        assert!(should_poll_companion_only(true, 0, false));
+        assert!(!should_poll_companion_only(true, 2, false));
+        assert!(!should_poll_companion_only(true, 0, true));
+        assert!(!should_poll_companion_only(false, 0, false));
+
+        // Bind logger reports companion upgrades (0 -> 2) even for the same model hash.
+        assert!(!should_log_binding_change((0x868E, 1, 0), (0x868E, 1, 0)));
+        assert!(should_log_binding_change((0x868E, 1, 0), (0x868E, 1, 2)));
+        assert!(should_log_binding_change((0x868E, 1, 0), (0x1234, 1, 0)));
     }
 
     #[test]
