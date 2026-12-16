@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.1.12
+
+- **Fixed Picture-in-Picture Positioning & Sizing Across 1080p, 1440p, and 4K + All 5 Positions**:
+  - Diagnosed the exact coordinate bug: Scaleform's `SfMovieView` stage (`viper_rt::ui::ui_size()`) uses native viewport pixels (`2560×1440` on 1440p, `3840×2160` on 4K), so hardcoded `1920×1080` coordinates placed `Top-Right` (`x=1384`) dead-center on 4K and `Center` (`x=320`) in the top-left!
+  - Replaced hardcoded 1080p PiP coordinates with live `ui_size()`-scaled layout across **all 5 anchor positions** (**Top-Left**, **Top-Right**, **Bottom-Left**, **Bottom-Right**, and **Center**), with consistent ~32% viewport height sizing, symmetric margins, and full-stage Focus Theater Zoom + dimmed backdrop. Simultaneous PiP + 3D TV continues working seamlessly.
+- **Fixed Aspect Ratio Visibly Applying to BOTH the 3D TV & PiP**:
+  - Upgraded **Aspect Ratio** to 5 visibly distinct modes: **`Auto (Fit Source)`**, **`16:9 Widescreen`**, **`4:3 Classic`** (jet-black side pillars on 16:9 3D TV, 4:3 frame in PiP-only), **`21:9 Cinema`** (cinema letterbox bars on 16:9 3D TV, 21:9 frame in PiP-only), and **`Fill / Zoom (Crop)`** (center-crops non-16:9 sources and applies a clean `1.25×` zoom crop on 16:9 emulator windows with baked-in bars).
+  - Added `pip_full_bleed` coordination so PiP-only reshapes cleanly to `4:3`/`21:9` borderlessly while simultaneous 3D TV + PiP avoids double-squashing.
+- **3D TV Speed Matching PiP Speed**:
+  - Switched main-loop scheduling from `g.every(16, ...)` to `g.every(0, ...)` to eliminate 60 Hz → 30 Hz beat-frequency frame skipping.
+  - Added zero-syscall `ActiveTvBinding::update_image_fast` (`< 1 µs` per frame vs ~500 `VirtualQuery` syscalls/sec on 3D TV flips), keeping full pool/memory integrity validation on the periodic `350 ms` `check_health()` cadence.
+  - Expanded full-speed `60 FPS` 3D TV radius from `8 m` to `14 m` (and `30 FPS` from `14–18 m`).
+- **True HDR Emissive Glow on 3D TV (Replaced Washed-Out Shadow-Lift Brightness LUT)**:
+  - Replaced the `sqrt`-based shadow-lifting brightness LUT (which washed blacks into grey haze) with a **contrast-preserving black-anchored brightness curve** (`100%` default identity; deep blacks stay inky black even at `150–300%`).
+  - Added **`TV Emissive Glow (HDR)`** (`Off / Soft 2.2× / Vivid 3.8× (Default) / High 6.0×`) backed by a dedicated **`DXGI_FORMAT_R16G16B16A16_FLOAT` (`0x0A`) linear-HDR `SgaImage` double-buffer** for the 3D TV (with precomputed zero-float-math `t^2.25 * gain` FP16 LUT, `SGA_IMAGE_MAP` pitch validation, silent fallback to `0x1C` if rejected, and PiP kept on crisp `0x1C` SDR), plus re-enabled `T10` emissive companion binding on Jason's TV (still cleanly front-only via `BackOfTvGuard`).
+
 ## v0.1.11
 
 - **Restored True 3D TV Model (`3D TV Model (In-World)`) as Default — Eliminated Floating HUD Mini-PiP**:

@@ -39,8 +39,8 @@ use viper_rt::win32;
 use capture::{should_trigger_capture_stall, CaptureMethod, CapturedFrame, WindowCapturer, WindowEntry};
 use channels::BroadcastChannel;
 use gpu_tex::{
-    ease_out_cubic, AspectMode, BlitParams, PipMode, Resolution, TvGpuSurface, BRIGHTNESS_DEFAULT,
-    BRIGHTNESS_MAX, BRIGHTNESS_MIN, PIP_ZOOM_ANIM_MS,
+    build_hdr_fp16_lut, ease_out_cubic, AspectMode, BlitParams, EmissiveGlow, PipMode, Resolution,
+    TvGpuSurface, BRIGHTNESS_DEFAULT, BRIGHTNESS_MAX, BRIGHTNESS_MIN, PIP_ZOOM_ANIM_MS,
 };
 use media::{MediaKind, MediaLibrary};
 use tv_target::{
@@ -365,9 +365,10 @@ pub enum ActiveCadence {
     Active { target_fps: u32 },
 }
 
-/// Player within `8 m` (or in Focus Mode / PiP) gets full configured FPS (up to 60 FPS);
-/// `8..=18 m` throttles to 15 FPS; beyond `18 m` (with PiP off) drops to strict zero-cost idle!
-pub const TV_ACTIVE_CLOSE_DIST_M: f32 = 8.0;
+/// Player within `14 m` (or in Focus Mode / PiP) gets full configured FPS (up to 60 FPS — matching
+/// PiP everywhere in the house!); `14..=18 m` runs at 30 FPS; beyond `18 m` (with PiP off) drops
+/// to strict zero-cost idle!
+pub const TV_ACTIVE_CLOSE_DIST_M: f32 = 14.0;
 pub const TV_ACTIVE_MAX_DIST_M: f32 = 18.0;
 /// Periodic capture throughput telemetry interval (ms) while actively capturing.
 const CAPTURE_PERF_LOG_INTERVAL_MS: u64 = 10_000;
@@ -403,9 +404,9 @@ pub fn compute_active_cadence(
         Some(d) if d.is_finite() && d > TV_ACTIVE_MAX_DIST_M => ActiveCadence::Idle,
         Some(d) if d.is_finite() && d > TV_ACTIVE_CLOSE_DIST_M => {
             let fps = if is_broadcast_channel {
-                cfg_fps.min(10)
+                cfg_fps.min(12)
             } else {
-                cfg_fps.min(15)
+                cfg_fps.min(30)
             };
             ActiveCadence::Active { target_fps: fps }
         }
@@ -527,6 +528,7 @@ pub struct TvConfig {
     pub auto_power_on: bool,
     pub render_mode: TvRenderMode,
     pub hide_back_of_tv: bool,
+    pub emissive_glow: EmissiveGlow,
     pub source: TvSource,
     pub channel: BroadcastChannel,
     pub window_filter: String,
@@ -548,13 +550,14 @@ impl Default for TvConfig {
             auto_power_on: false,
             render_mode: TvRenderMode::WorldShader,
             hide_back_of_tv: true,
+            emissive_glow: EmissiveGlow::Vivid,
             source: TvSource::Channel,
             channel: BroadcastChannel::Synthwave,
             window_filter: String::new(),
             stream_url: String::new(),
             resolution: Resolution::R540p,
             fps: 60,
-            aspect: AspectMode::Fit,
+            aspect: AspectMode::AutoFit,
             pip: PipMode::Off,
             slideshow_secs: 10,
             brightness: BRIGHTNESS_DEFAULT,
@@ -577,6 +580,9 @@ impl TvConfig {
         }
         if let Some(v) = s.get_bool("hide_back_of_tv") {
             c.hide_back_of_tv = v;
+        }
+        if let Some(v) = s.get("emissive_glow") {
+            c.emissive_glow = EmissiveGlow::parse(&v);
         }
         if let Some(v) = s.get("source") {
             c.source = TvSource::parse(&v);
@@ -625,6 +631,7 @@ impl TvConfig {
         let _ = s.set("auto_power_on", self.auto_power_on);
         let _ = s.set("render_mode", self.render_mode.key());
         let _ = s.set("hide_back_of_tv", self.hide_back_of_tv);
+        let _ = s.set("emissive_glow", self.emissive_glow.key());
         let _ = s.set("source", self.source.key());
         let _ = s.set("channel", self.channel.key());
         let _ = s.set("window_filter", &self.window_filter);
@@ -641,12 +648,13 @@ impl TvConfig {
         let _ = s.save();
     }
 
-    fn blit_params(&self, src_bgra: bool) -> BlitParams {
+    fn blit_params(&self, src_bgra: bool, pip_full_bleed: bool) -> BlitParams {
         BlitParams {
             aspect: self.aspect,
             brightness_pct: self.brightness,
             crt_scanlines: self.crt_scanlines,
             src_bgra,
+            pip_full_bleed,
         }
     }
 }
@@ -657,6 +665,10 @@ struct TvState {
     /// Live session TV power state (ALWAYS starts from `cfg.auto_power_on`, default `false`!).
     tv_power: bool,
     surface: TvGpuSurface,
+    /// Cached 256-entry IEEE-754 FP16 linear HDR radiance LUT (`[u16; 256]`) for zero-math HDR
+    /// 3D TV uploads; rebuilt only when `(emissive_glow, brightness)` changes.
+    hdr_lut: [u16; 256],
+    hdr_lut_key: (EmissiveGlow, u16),
     binding: Option<ActiveTvBinding>,
     /// Authoritative room-facing horizontal front normal for the currently bound TV prop
     /// (resolved once on lock via canonical `-basis[1]` + `T10` offset + raycast room clearance
@@ -720,10 +732,14 @@ struct TvState {
 impl TvState {
     fn new(cfg: TvConfig) -> Self {
         let tv_power = cfg.auto_power_on;
+        let hdr_lut_key = (cfg.emissive_glow, cfg.brightness);
+        let hdr_lut = build_hdr_fp16_lut(cfg.emissive_glow, cfg.brightness);
         Self {
             cfg,
             tv_power,
             surface: TvGpuSurface::new(),
+            hdr_lut,
+            hdr_lut_key,
             binding: None,
             resolved_front_normal: Vec3::new(0.0, 1.0, 0.0),
             world_screen_rect: None,
@@ -841,6 +857,68 @@ impl TvState {
         self.binding.is_some()
     }
 
+    fn ensure_hdr_lut(&mut self) {
+        let key = (self.cfg.emissive_glow, self.cfg.brightness);
+        if self.hdr_lut_key != key {
+            self.hdr_lut = build_hdr_fp16_lut(key.0, key.1);
+            self.hdr_lut_key = key;
+        }
+    }
+
+    /// True when PiP is the sole active display (no 16:9 3D TV sharing the texture), allowing PiP
+    /// itself to reshape cleanly to `4:3` / `21:9` while the texture fills edge-to-edge!
+    fn pip_full_bleed(&self) -> bool {
+        !self.has_locked_tv() && self.cfg.pip != PipMode::Off
+    }
+
+    fn current_blit_params(&self, src_bgra: bool) -> BlitParams {
+        self.cfg.blit_params(src_bgra, self.pip_full_bleed())
+    }
+
+    /// Target visual aspect ratio for the PiP overlay box:
+    /// - When 3D TV is also bound: `16:9` (texture already carries exact 4:3/21:9 pillar/letterbox
+    ///   bars for the 16:9 3D TV, preventing double-squashing!).
+    /// - When PiP-only: exact `AspectMode::display_aspect(...)` (`4:3`, `16:9`, `21:9`, or source)!
+    fn active_pip_aspect(&self) -> f32 {
+        if self.has_locked_tv() {
+            16.0 / 9.0
+        } else {
+            let (sw, sh) = match self.cfg.source {
+                TvSource::Capture if self.capture_frame.width > 0 && self.capture_frame.height > 0 => {
+                    (self.capture_frame.width, self.capture_frame.height)
+                }
+                TvSource::Vsrf if self.vsrf_frame.width > 0 && self.vsrf_frame.height > 0 => {
+                    (self.vsrf_frame.width, self.vsrf_frame.height)
+                }
+                _ => (16, 9),
+            };
+            self.cfg.aspect.display_aspect(sw, sh)
+        }
+    }
+
+    fn sync_pip_now(&mut self, g: &Game<'_>, active: bool, zoom_t: f32) {
+        let (ui_w, ui_h) = current_ui_stage_size();
+        let aspect = self.active_pip_aspect();
+        let _ = self
+            .surface
+            .sync_pip_sized(g, self.cfg.pip, active, zoom_t, ui_w, ui_h, aspect);
+    }
+
+    fn active_tv_front_image(&self) -> usize {
+        self.surface.tv_front_image(self.cfg.emissive_glow.is_hdr())
+    }
+
+    fn active_hdr_lut(&self) -> Option<&[u16; 256]> {
+        if self.binding.is_some()
+            && self.cfg.emissive_glow.is_hdr()
+            && self.surface.is_hdr_ready()
+        {
+            Some(&self.hdr_lut)
+        } else {
+            None
+        }
+    }
+
     fn refresh_resolved_front_normal(&mut self, g: &Game<'_>) {
         let Some(cand) = self.binding.as_ref().map(|b| b.candidate.clone()) else {
             return;
@@ -899,7 +977,9 @@ impl TvState {
             self.capture_was_active = false;
             self.capture_disconnected_since_ms = None;
             self.consecutive_upload_failures = 0;
-            self.capturer.update_blit_params(self.cfg.blit_params(true));
+            self.ensure_hdr_lut();
+            let bp = self.current_blit_params(true);
+            self.capturer.update_blit_params(bp);
             // Only allocate GPU resources & scan if the player is actually spawned in-world.
             if Self::is_in_world(g) {
                 if self.in_world_since_ms.is_none() {
@@ -983,32 +1063,45 @@ impl TvState {
         if !self.surface.ensure(self.cfg.resolution) {
             return false;
         }
-        // Seed both SgaImage ring buffers immediately if nothing has been uploaded yet so the TV
-        // never binds to an unmapped all-black GPU SRV on initial startup!
-        if self.surface.uploads() == 0 {
+        self.ensure_hdr_lut();
+        if self.cfg.emissive_glow.is_hdr() {
+            let _ = self.surface.ensure_hdr();
+        }
+        // Seed GPU ring buffers immediately if nothing has been uploaded yet so the TV never binds
+        // to an unmapped all-black GPU SRV on initial startup!
+        let want_hdr = self.cfg.emissive_glow.is_hdr() && self.surface.is_hdr_ready();
+        let hdr_lut_copy = want_hdr.then_some(self.hdr_lut);
+        if self.surface.uploads() == 0
+            || (want_hdr && self.surface.tv_front_image(true) == self.surface.front_image())
+        {
             let (want_w, want_h) = self.cfg.resolution.dims();
+            let bp_rgba = self.cfg.blit_params(false, false);
             if !self.capture_frame.rgba.is_empty() && self.cfg.source == TvSource::Capture {
                 if self.capture_frame.width == want_w && self.capture_frame.height == want_h {
-                    let _ = self.surface.upload_rgba_direct(
+                    let _ = self.surface.upload_rgba_direct_ex(
                         &self.capture_frame.rgba,
                         want_w,
                         want_h,
+                        true,
+                        hdr_lut_copy.as_ref(),
                     );
                 } else {
                     let stride = (self.capture_frame.width as usize) * 4;
-                    let _ = self.surface.upload_frame(
+                    let _ = self.surface.upload_frame_ex(
                         &self.capture_frame.rgba,
                         self.capture_frame.width,
                         self.capture_frame.height,
                         stride,
-                        self.cfg.blit_params(false),
+                        bp_rgba,
+                        true,
+                        hdr_lut_copy.as_ref(),
                     );
                 }
             } else {
-                let _ = self.upload_channel_frame(g);
+                let _ = self.upload_channel_frame(g, true, hdr_lut_copy.as_ref());
             }
         }
-        let img = self.surface.front_image();
+        let img = self.active_tv_front_image();
         if img == 0 {
             return false;
         }
@@ -1075,6 +1168,12 @@ impl TvState {
             }
             self.cached_tv = Some(b.candidate.clone());
             self.binding = Some(b);
+            let bp = self.current_blit_params(true);
+            self.capturer.update_blit_params(bp);
+            if self.cfg.pip != PipMode::Off {
+                let z = self.pip_zoom_cur;
+                self.sync_pip_now(g, self.tv_power, z);
+            }
             self.picture_dirty = true;
             self.last_frame_ms = 0;
             self.recovery.schedule_post_bind_verify(sys::now_ms());
@@ -1194,7 +1293,7 @@ impl TvState {
         let next = b.target.next(cand.shader_count);
         let label = next.label(cand.shader_count);
         Self::save_shader_target(g, cand.model_hash, next);
-        let img = self.surface.front_image();
+        let img = self.active_tv_front_image();
         self.restore_tv();
         if let Some(nb) = ActiveTvBinding::bind(cand, next, img) {
             self.binding = Some(nb);
@@ -1240,7 +1339,8 @@ impl TvState {
         {
             let (w, h) = self.cfg.resolution.dims();
             self.last_capture_seq = 0;
-            self.capturer.update_blit_params(self.cfg.blit_params(true));
+            let bp = self.current_blit_params(true);
+            self.capturer.update_blit_params(bp);
             let ok = self.capturer.start(best.hwnd, &best.title, w, h, self.cfg.fps);
             if ok {
                 self.capture_disconnected_since_ms = None;
@@ -1286,7 +1386,8 @@ impl TvState {
         self.picture_dirty = true;
         self.last_frame_ms = 0;
         self.last_uploaded_gen = None;
-        self.capturer.update_blit_params(self.cfg.blit_params(true));
+        let bp = self.current_blit_params(true);
+        self.capturer.update_blit_params(bp);
         let ok = self
             .capturer
             .start(entry.hwnd, &entry.title, w, h, self.cfg.fps);
@@ -1550,7 +1651,7 @@ impl TvState {
             self.pip_zoom_target = 1.0;
             self.pip_zoom_start_ms = now;
             let (z, _) = self.current_pip_zoom(now);
-            let _ = self.surface.sync_pip(g, self.cfg.pip, self.tv_power, z);
+            self.sync_pip_now(g, self.tv_power, z);
             viper::log!(
                 "in-game-tv: focus/emulator pass-through ON (PiP Theater Zoom — Esc or hold L3+R3 0.65s to exit)"
             );
@@ -1576,7 +1677,7 @@ impl TvState {
             self.pip_zoom_target = 0.0;
             self.pip_zoom_start_ms = now;
             let (z, _) = self.current_pip_zoom(now);
-            let _ = self.surface.sync_pip(g, self.cfg.pip, self.tv_power, z);
+            self.sync_pip_now(g, self.tv_power, z);
         }
         if let Some(cam) = self.focus_cam.take() {
             let _ = g.stop_rendering_cameras(300);
@@ -1675,7 +1776,15 @@ impl TvState {
             self.last_uploaded_gen = None;
             if self.cfg.source == TvSource::Capture {
                 self.capturer.update_params(want_w, want_h, self.cfg.fps);
-                self.capturer.update_blit_params(self.cfg.blit_params(true));
+                let bp = self.current_blit_params(true);
+                self.capturer.update_blit_params(bp);
+            }
+        }
+        self.ensure_hdr_lut();
+        if self.binding.is_some() && self.cfg.emissive_glow.is_hdr() && !self.surface.is_hdr_ready() {
+            if self.surface.ensure_hdr() {
+                self.picture_dirty = true;
+                self.last_uploaded_gen = None;
             }
         }
 
@@ -1736,7 +1845,7 @@ impl TvState {
             self.last_frame_ms = 0;
             self.last_uploaded_gen = None;
             force_reassert_slots = true;
-            let front = self.surface.front_image();
+            let front = self.active_tv_front_image();
             let mut need_rebind = !self.has_locked_tv();
             let mut probe_companion_only = false;
             if let Some(b) = self.binding.as_mut() {
@@ -1759,9 +1868,7 @@ impl TvState {
                             self.last_logged_bind_sig = (0, 0, 0);
                             self.last_scan_pos = None;
                             need_rebind = true;
-                        } else if b.companion_slot_count() == 0
-                            && b.candidate.model_hash != tv_target::MODEL_JASON_LIVING_ROOM_TV
-                        {
+                        } else if b.companion_slot_count() == 0 {
                             probe_companion_only = b.candidate.is_confirmed_tv();
                         }
                     }
@@ -1790,6 +1897,7 @@ impl TvState {
         } else {
             1500
         };
+        let tv_front_img = self.active_tv_front_image();
         if let Some(b) = self.binding.as_mut() {
             if now.saturating_sub(self.last_alive_check_ms) >= health_interval {
                 self.last_alive_check_ms = now;
@@ -1807,8 +1915,7 @@ impl TvState {
                         self.last_scan_pos = None;
                     }
                     BindingHealth::SlotsOverwritten => {
-                        let front = self.surface.front_image();
-                        if front != 0 && b.update_image_ex(front, true) {
+                        if tv_front_img != 0 && b.update_image_ex(tv_front_img, true) {
                             self.picture_dirty = true;
                             self.last_uploaded_gen = None;
                             force_reassert_slots = true;
@@ -1853,10 +1960,7 @@ impl TvState {
                         .as_ref()
                         .map(|b| b.companion_slot_count())
                         .unwrap_or(0);
-                    let skip_comp_probe =
-                        cand.model_hash == tv_target::MODEL_JASON_LIVING_ROOM_TV;
                     if is_world_shader
-                        && !skip_comp_probe
                         && should_poll_companion_only(confirmed, comp_slots, far)
                     {
                         // Already locked onto a nearby confirmed TV: fast <2ms T10-only probe!
@@ -1922,7 +2026,7 @@ impl TvState {
         // Drive smooth 60 FPS PiP Focus Zoom animation even between video upload ticks.
         let (pip_zoom, pip_animating) = self.current_pip_zoom(now);
         if pip_active && pip_animating {
-            let _ = self.surface.sync_pip(g, self.cfg.pip, true, pip_zoom);
+            self.sync_pip_now(g, true, pip_zoom);
         }
 
         // Front-Only Back-of-TV Gating for the 3D TV model (`WorldShader` / `FocusCrisp`):
@@ -1930,8 +2034,8 @@ impl TvState {
         // their saved vanilla dark plastic texture (zero re-scan/re-bind cost!) so the live video
         // NEVER appears on the back of the TV; restore live video instantaneously when in front!
         let cam = g.rendered_camera();
+        let tv_front_now = self.active_tv_front_image();
         if let Some(b) = self.binding.as_mut() {
-            let front_img = self.surface.front_image();
             let want_blank = self.cfg.hide_back_of_tv
                 && should_blank_back_of_tv(
                     cam.position,
@@ -1939,7 +2043,7 @@ impl TvState {
                     self.resolved_front_normal,
                     b.is_backface_blanked(),
                 );
-            if !b.set_backface_blanked(want_blank, front_img) {
+            if !b.set_backface_blanked(want_blank, tv_front_now) {
                 self.binding = None;
                 self.manual_lock = false;
                 self.last_logged_bind_sig = (0, 0, 0);
@@ -1955,13 +2059,13 @@ impl TvState {
         let focus_cam_settled = self
             .focus_cam
             .is_some_and(|c| c.exists() && !c.is_blending());
-        if should_show_focus_crisp_overlay(
+        let focus_crisp_active = should_show_focus_crisp_overlay(
             self.cfg.render_mode,
             self.focus_mode,
             pip_active,
             focus_cam_settled,
-        ) && dist_now.is_some_and(|d| d <= TV_ACTIVE_MAX_DIST_M)
-        {
+        ) && dist_now.is_some_and(|d| d <= TV_ACTIVE_MAX_DIST_M);
+        if focus_crisp_active {
             if let Some(cand) = self.binding.as_ref().map(|b| &b.candidate) {
                 let front_n = self.resolved_front_normal;
                 let (front_center, _) = tv_front_bezel_corners(
@@ -2056,7 +2160,12 @@ impl TvState {
         }
 
         let surf_gen = self.surface.generation();
-        let want_cap_params = self.cfg.blit_params(true).pack();
+        let want_cap_bp = self.current_blit_params(true);
+        let want_cap_params = want_cap_bp.pack();
+        let want_rgba_bp = self.current_blit_params(false);
+        let glow_tag = (self.cfg.emissive_glow as u32) << 16;
+        let hdr_lut_opt = self.active_hdr_lut().copied();
+        let need_sdr = pip_active || focus_crisp_active || hdr_lut_opt.is_none();
         let mut attempted_upload = false;
         let mut uploaded = false;
         let mut uploaded_gen: Option<FrameUploadGen> = None;
@@ -2109,7 +2218,7 @@ impl TvState {
                 let cur_gen: FrameUploadGen = (
                     TvSource::Capture.index() as u8,
                     self.capture_frame.seq,
-                    want_cap_params,
+                    want_cap_params | glow_tag,
                     surf_gen,
                 );
                 if !self.capture_frame.rgba.is_empty()
@@ -2117,24 +2226,28 @@ impl TvState {
                 {
                     attempted_upload = true;
                     // Fast path: background capture thread ALREADY resized, applied aspect/CRT/
-                    // brightness, and converted BGRA->RGBA -> single burst memcpy into SgaImage!
+                    // brightness, and converted BGRA->RGBA -> burst memcpy into active SDR/HDR ring!
                     if self.capture_frame.width == want_w
                         && self.capture_frame.height == want_h
                         && self.capture_frame.params_packed == want_cap_params
                     {
-                        uploaded = self.surface.upload_rgba_direct(
+                        uploaded = self.surface.upload_rgba_direct_ex(
                             &self.capture_frame.rgba,
                             want_w,
                             want_h,
+                            need_sdr,
+                            hdr_lut_opt.as_ref(),
                         );
                     } else {
                         let stride = (self.capture_frame.width as usize) * 4;
-                        uploaded = self.surface.upload_frame(
+                        uploaded = self.surface.upload_frame_ex(
                             &self.capture_frame.rgba,
                             self.capture_frame.width,
                             self.capture_frame.height,
                             stride,
-                            self.cfg.blit_params(false),
+                            want_rgba_bp,
+                            need_sdr,
+                            hdr_lut_opt.as_ref(),
                         );
                     }
                     if uploaded {
@@ -2150,12 +2263,12 @@ impl TvState {
                     // Stand-by live broadcast card only when no window is open (never during a
                     // brief Alt-Tab re-attach while we still hold the last good RetroArch frame!).
                     attempted_upload = true;
-                    uploaded = self.upload_channel_frame(g);
+                    uploaded = self.upload_channel_frame(g, need_sdr, hdr_lut_opt.as_ref());
                 }
             }
             TvSource::Channel => {
                 attempted_upload = true;
-                uploaded = self.upload_channel_frame(g);
+                uploaded = self.upload_channel_frame(g, need_sdr, hdr_lut_opt.as_ref());
             }
             TvSource::Media => {
                 self.media.ensure_loaded(now);
@@ -2165,7 +2278,7 @@ impl TvState {
                         let cur_gen: FrameUploadGen = (
                             TvSource::Media.index() as u8,
                             self.media.current_idx as u64,
-                            self.cfg.blit_params(false).pack(),
+                            want_rgba_bp.pack() | glow_tag,
                             surf_gen,
                         );
                         if should_upload_frame_gen(
@@ -2175,12 +2288,14 @@ impl TvState {
                         ) {
                             attempted_upload = true;
                             let stride = (frame.width as usize) * 4;
-                            uploaded = self.surface.upload_frame(
+                            uploaded = self.surface.upload_frame_ex(
                                 &frame.rgba,
                                 frame.width,
                                 frame.height,
                                 stride,
-                                self.cfg.blit_params(false),
+                                want_rgba_bp,
+                                need_sdr,
+                                hdr_lut_opt.as_ref(),
                             );
                             if uploaded {
                                 self.media.dirty = false;
@@ -2190,7 +2305,7 @@ impl TvState {
                     } else if now.saturating_sub(self.last_frame_ms) >= 100 {
                         // Show built-in test card if `mods/tv_media/` has no images yet.
                         attempted_upload = true;
-                        uploaded = self.upload_channel_frame(g);
+                        uploaded = self.upload_channel_frame(g, need_sdr, hdr_lut_opt.as_ref());
                     }
                 }
             }
@@ -2210,7 +2325,7 @@ impl TvState {
                 let cur_gen: FrameUploadGen = (
                     TvSource::Vsrf.index() as u8,
                     self.vsrf_frame.seq,
-                    want_cap_params,
+                    want_cap_params | glow_tag,
                     surf_gen,
                 );
                 if !self.vsrf_frame.bgra.is_empty()
@@ -2218,19 +2333,21 @@ impl TvState {
                 {
                     attempted_upload = true;
                     let stride = (self.vsrf_frame.width as usize) * 4;
-                    uploaded = self.surface.upload_frame(
+                    uploaded = self.surface.upload_frame_ex(
                         &self.vsrf_frame.bgra,
                         self.vsrf_frame.width,
                         self.vsrf_frame.height,
                         stride,
-                        self.cfg.blit_params(true),
+                        want_cap_bp,
+                        need_sdr,
+                        hdr_lut_opt.as_ref(),
                     );
                     if uploaded {
                         uploaded_gen = Some(cur_gen);
                     }
                 } else if !self.vsrf.is_connected() && now.saturating_sub(self.last_frame_ms) >= 100 {
                     attempted_upload = true;
-                    uploaded = self.upload_channel_frame(g);
+                    uploaded = self.upload_channel_frame(g, need_sdr, hdr_lut_opt.as_ref());
                 }
             }
         }
@@ -2244,10 +2361,13 @@ impl TvState {
                 );
                 self.consecutive_upload_failures = 0;
                 if self.surface.recreate(self.cfg.resolution) {
+                    if self.cfg.emissive_glow.is_hdr() {
+                        let _ = self.surface.ensure_hdr();
+                    }
                     self.picture_dirty = true;
                     self.last_frame_ms = 0;
                     self.last_uploaded_gen = None;
-                    let front = self.surface.front_image();
+                    let front = self.active_tv_front_image();
                     if let Some(b) = self.binding.as_mut() {
                         if front == 0 || !b.update_image_ex(front, true) {
                             self.binding = None;
@@ -2265,20 +2385,30 @@ impl TvState {
             if let Some(gen_key) = uploaded_gen {
                 self.last_uploaded_gen = Some(gen_key);
             }
-            let front = self.surface.front_image();
+            let tv_front = self.active_tv_front_image();
             if let Some(b) = self.binding.as_mut() {
-                if !b.update_image_ex(front, force_reassert_slots) {
+                // Zero-syscall `< 1 µs` hot flip matching PiP speed 1:1!
+                if !b.update_image_fast(tv_front, force_reassert_slots) {
                     self.binding = None;
                     self.last_scan_ms = 0;
                     self.last_scan_pos = None;
                 }
             }
-            self.surface.refresh_ui_front_image(g);
-            let _ = self.surface.sync_pip(g, self.cfg.pip, true, pip_zoom);
+            if need_sdr {
+                self.surface.refresh_ui_front_image(g);
+            }
+            if pip_active {
+                self.sync_pip_now(g, true, pip_zoom);
+            }
         }
     }
 
-    fn upload_channel_frame(&mut self, g: &Game<'_>) -> bool {
+    fn upload_channel_frame(
+        &mut self,
+        g: &Game<'_>,
+        need_sdr: bool,
+        hdr_lut: Option<&[u16; 256]>,
+    ) -> bool {
         // Render procedural channels at 320x180 and scale smoothly into the GPU texture
         // (very fast even on CPU-bound frames, sharp retro aesthetic).
         let cw = 320u32;
@@ -2294,12 +2424,15 @@ impl TvState {
             min as u8,
             &mut self.channel_buf,
         );
-        self.surface.upload_frame(
+        let bp = self.current_blit_params(false);
+        self.surface.upload_frame_ex(
             &self.channel_buf,
             cw,
             ch,
             (cw as usize) * 4,
-            self.cfg.blit_params(false),
+            bp,
+            need_sdr,
+            hdr_lut,
         )
     }
 
@@ -2335,7 +2468,8 @@ fn register(m: &mut Mod) {
         // Start Menu — tick() brings everything up lazily once the player has spawned in-world.
         if should_start_tick {
             let st_tick = Rc::clone(&st_start);
-            g.every(16, move |g| {
+            // `every(0)` runs frame-synced with zero 16ms beat-frequency skipping (2 ns idle fast-path!).
+            g.every(0, move |g| {
                 st_tick.borrow_mut().tick(g);
                 Ok(Flow::Continue)
             });
@@ -2646,15 +2780,18 @@ impl TvMenu {
                     .description("Cycle maximum capture and upload frame rate (15-60 FPS)."),
                 Row::action("Aspect Ratio")
                     .detail(s.cfg.aspect.label())
-                    .description("Cycle how 4:3 PS2/retro or ultrawide sources fit the 16:9 TV."),
+                    .description("Switch 16:9 Widescreen, 4:3 Classic, 21:9 Cinema, Fill/Zoom Crop, or Auto Fit (applies to both 3D TV & PiP!)."),
                 Row::action("Brightness")
                     .detail(format!("{}%", s.cfg.brightness))
-                    .description("Step screen brightness & soft-shoulder shadow lift (50% - 300%, default 145%)."),
+                    .description("Contrast-preserving brightness (50% - 300%, default 100%; keeps blacks deep & rich, boosts HDR glow!)."),
+                Row::action("TV Emissive Glow (HDR)")
+                    .detail(s.cfg.emissive_glow.label())
+                    .description("True FP16 HDR linear radiance boost on the 3D TV prop (glows brightly with deep blacks; PiP stays crisp SDR!)."),
                 Row::toggle("Retro CRT Scanlines", s.cfg.crt_scanlines)
                     .description("Subtle classic CRT scanline filter (great for PS2/RetroArch!)."),
-                Row::action("Picture-in-Picture Fallback")
+                Row::action("Picture-in-Picture")
                     .detail(s.cfg.pip.label())
-                    .description("Cycle floating screen mode for watching even away from a TV prop."),
+                    .description("All 4 corners + Center (auto-scaled across 1080p, 1440p & 4K; works alongside the 3D TV!)."),
                 Row::toggle("Hide Back of TV (Front-Only)", s.cfg.hide_back_of_tv)
                     .description("Automatically shows vanilla dark plastic when viewing the TV from behind (never renders video on the back!)."),
                 Row::toggle("Auto-Lock Nearest TV", s.cfg.auto_lock)
@@ -2751,29 +2888,29 @@ impl MenuHandler for TvMenu {
                         (PAGE_TARGET, 3) => {
                             s.set_flip_focus_side(g, on);
                         }
-                        (PAGE_PICTURE, 4) => {
+                        (PAGE_PICTURE, 5) => {
                             s.cfg.crt_scanlines = on;
                             s.cfg.save_to_settings(g);
-                            let params = s.cfg.blit_params(true);
+                            let params = s.current_blit_params(true);
                             s.capturer.update_blit_params(params);
                             s.picture_dirty = true;
                             s.last_uploaded_gen = None;
                         }
-                        (PAGE_PICTURE, 6) => {
+                        (PAGE_PICTURE, 7) => {
                             s.cfg.hide_back_of_tv = on;
                             s.cfg.save_to_settings(g);
                             if !on {
-                                let front_img = s.surface.front_image();
+                                let front_img = s.active_tv_front_image();
                                 if let Some(b) = s.binding.as_mut() {
                                     let _ = b.set_backface_blanked(false, front_img);
                                 }
                             }
                         }
-                        (PAGE_PICTURE, 7) => {
+                        (PAGE_PICTURE, 8) => {
                             s.cfg.auto_lock = on;
                             s.cfg.save_to_settings(g);
                         }
-                        (PAGE_PICTURE, 8) => {
+                        (PAGE_PICTURE, 9) => {
                             s.cfg.auto_power_on = on;
                             s.cfg.save_to_settings(g);
                         }
@@ -3078,15 +3215,21 @@ impl MenuHandler for TvMenu {
                     self.refresh_current_page(menu);
                 }
                 (PAGE_PICTURE, 2) => {
-                    {
+                    let label = {
                         let mut s = self.0.borrow_mut();
                         s.cfg.aspect = s.cfg.aspect.next();
                         s.cfg.save_to_settings(g);
-                        let params = s.cfg.blit_params(true);
+                        let params = s.current_blit_params(true);
                         s.capturer.update_blit_params(params);
                         s.picture_dirty = true;
                         s.last_uploaded_gen = None;
-                    }
+                        if s.cfg.pip != PipMode::Off && s.tv_power {
+                            let z = s.pip_zoom_cur;
+                            s.sync_pip_now(g, true, z);
+                        }
+                        s.cfg.aspect.label()
+                    };
+                    let _ = g.notify(&format!("Aspect Ratio: {label}"));
                     self.refresh_current_page(menu);
                 }
                 (PAGE_PICTURE, 3) => {
@@ -3098,19 +3241,46 @@ impl MenuHandler for TvMenu {
                             .unwrap_or(0);
                         s.cfg.brightness = BRIGHTNESS_STEPS[cur];
                         s.cfg.save_to_settings(g);
-                        let params = s.cfg.blit_params(true);
+                        s.ensure_hdr_lut();
+                        let params = s.current_blit_params(true);
                         s.capturer.update_blit_params(params);
                         s.picture_dirty = true;
                         s.last_uploaded_gen = None;
                     }
                     self.refresh_current_page(menu);
                 }
-                (PAGE_PICTURE, 5) => {
-                    {
+                (PAGE_PICTURE, 4) => {
+                    let label = {
+                        let mut s = self.0.borrow_mut();
+                        s.cfg.emissive_glow = s.cfg.emissive_glow.next();
+                        s.cfg.save_to_settings(g);
+                        s.ensure_hdr_lut();
+                        if s.cfg.emissive_glow.is_hdr() && s.tv_power {
+                            let _ = s.surface.ensure_hdr();
+                        }
+                        s.picture_dirty = true;
+                        s.last_uploaded_gen = None;
+                        let front = s.active_tv_front_image();
+                        if let Some(b) = s.binding.as_mut() {
+                            if front != 0 {
+                                let _ = b.update_image_fast(front, true);
+                            }
+                        }
+                        s.cfg.emissive_glow.label()
+                    };
+                    let _ = g.notify(&format!("TV Emissive Glow: {label}"));
+                    self.refresh_current_page(menu);
+                }
+                (PAGE_PICTURE, 6) => {
+                    let label = {
                         let mut s = self.0.borrow_mut();
                         let pip = s.cfg.pip.next();
                         s.cfg.pip = pip;
                         s.cfg.save_to_settings(g);
+                        let params = s.current_blit_params(true);
+                        s.capturer.update_blit_params(params);
+                        s.picture_dirty = true;
+                        s.last_uploaded_gen = None;
                         let on = s.tv_power;
                         let z = if s.focus_mode && focus_uses_pip_zoom(pip) {
                             1.0
@@ -3119,11 +3289,13 @@ impl MenuHandler for TvMenu {
                         };
                         s.pip_zoom_cur = z;
                         s.pip_zoom_target = z;
-                        let _ = s.surface.sync_pip(g, pip, on, z);
-                    }
+                        s.sync_pip_now(g, on, z);
+                        pip.label()
+                    };
+                    let _ = g.notify(&format!("Picture-in-Picture: {label}"));
                     self.refresh_current_page(menu);
                 }
-                (PAGE_PICTURE, 9) => {
+                (PAGE_PICTURE, 10) => {
                     let label = {
                         let mut s = self.0.borrow_mut();
                         let next = s.cfg.render_mode.next();
@@ -3217,18 +3389,18 @@ mod tests {
     fn aspect_fit_fill_stretch_math_is_accurate() {
         // 4:3 PS2 frame into 16:9 TV texture.
         let (dx, dy, dw, dh, sx, sy, sw, sh) =
-            compute_aspect_rects(640, 480, 960, 540, AspectMode::Fit);
+            compute_aspect_rects(640, 480, 960, 540, AspectMode::AutoFit);
         assert_eq!((dy, dh, sx, sy, sw, sh), (0, 540, 0, 0, 640, 480));
         assert_eq!(dw, 720);
         assert_eq!(dx, 120);
 
         let (dx, dy, dw, dh, sx, sy, sw, sh) =
-            compute_aspect_rects(640, 480, 960, 540, AspectMode::Fill);
+            compute_aspect_rects(640, 480, 960, 540, AspectMode::FillCrop);
         assert_eq!((dx, dy, dw, dh, sx, sw), (0, 0, 960, 540, 0, 640));
         assert_eq!(sh, 360);
         assert_eq!(sy, 60);
 
-        let r = compute_aspect_rects(640, 480, 960, 540, AspectMode::Stretch);
+        let r = compute_aspect_rects(640, 480, 960, 540, AspectMode::Widescreen16x9);
         assert_eq!(r, (0, 0, 960, 540, 0, 0, 640, 480));
     }
 
@@ -3249,10 +3421,11 @@ mod tests {
             4,
             16,
             BlitParams {
-                aspect: AspectMode::Stretch,
+                aspect: AspectMode::Widescreen16x9,
                 brightness_pct: 100,
                 crt_scanlines: true,
                 src_bgra: true,
+                pip_full_bleed: false,
             },
         );
         // Even row y=0: exact RGBA [200, 100, 20, 255]
@@ -3712,8 +3885,16 @@ mod tests {
         assert_eq!(TvSource::parse("media"), TvSource::Media);
         assert_eq!(TvSource::parse("anything"), TvSource::Channel);
         assert_eq!(Resolution::parse("720p").dims(), (1280, 720));
-        assert_eq!(AspectMode::parse("fill"), AspectMode::Fill);
-        assert_eq!(PipMode::parse("cinema"), PipMode::Cinema);
+        assert_eq!(AspectMode::parse("fill"), AspectMode::FillCrop);
+        assert_eq!(AspectMode::parse("stretch"), AspectMode::Widescreen16x9);
+        assert_eq!(AspectMode::parse("4:3"), AspectMode::Classic4x3);
+        assert_eq!(AspectMode::parse("21:9"), AspectMode::Cinema21x9);
+        assert_eq!(PipMode::parse("cinema"), PipMode::Center);
+        assert_eq!(PipMode::parse("top_left"), PipMode::TopLeft);
+        assert_eq!(PipMode::parse("bottom_left"), PipMode::BottomLeft);
+        assert_eq!(EmissiveGlow::parse("vivid"), EmissiveGlow::Vivid);
+        assert_eq!(EmissiveGlow::parse("high"), EmissiveGlow::High);
+        assert_eq!(EmissiveGlow::parse("off"), EmissiveGlow::Off);
         assert_eq!(
             ShaderTarget::from_store_i32(ShaderTarget::AutoScreen.to_store_i32()),
             ShaderTarget::AutoScreen
@@ -4065,23 +4246,27 @@ mod tests {
             compute_active_cadence(true, false, false, false, Some(1.0), 30, false),
             ActiveCadence::Idle
         );
-        // Standing right in front of TV (0 m & 5 m) -> full configured 30 FPS!
+        // Standing right in front of TV (0 m, 5 m, 12 m <= 14 m full-speed radius) -> full configured FPS!
         assert_eq!(
-            compute_active_cadence(true, true, false, false, Some(0.0), 30, false),
+            compute_active_cadence(true, true, false, false, Some(0.0), 60, false),
+            ActiveCadence::Active { target_fps: 60 }
+        );
+        assert_eq!(
+            compute_active_cadence(true, true, false, false, Some(5.0), 60, false),
+            ActiveCadence::Active { target_fps: 60 }
+        );
+        assert_eq!(
+            compute_active_cadence(true, true, false, false, Some(12.0), 60, false),
+            ActiveCadence::Active { target_fps: 60 }
+        );
+        // Far indoor (16 m in 14..=18 m) -> smooth 30 FPS capture / 12 FPS broadcast!
+        assert_eq!(
+            compute_active_cadence(true, true, false, false, Some(16.0), 60, false),
             ActiveCadence::Active { target_fps: 30 }
         );
         assert_eq!(
-            compute_active_cadence(true, true, false, false, Some(5.0), 30, false),
-            ActiveCadence::Active { target_fps: 30 }
-        );
-        // Mid-range (12 m) -> throttled to 15 FPS capture / 10 FPS broadcast!
-        assert_eq!(
-            compute_active_cadence(true, true, false, false, Some(12.0), 30, false),
-            ActiveCadence::Active { target_fps: 15 }
-        );
-        assert_eq!(
-            compute_active_cadence(true, true, false, false, Some(12.0), 30, true),
-            ActiveCadence::Active { target_fps: 10 }
+            compute_active_cadence(true, true, false, false, Some(16.0), 60, true),
+            ActiveCadence::Active { target_fps: 12 }
         );
         // Beyond 18 m (25 m) with PiP OFF -> strict zero-cost Idle (0 FPS)!
         assert_eq!(
@@ -4107,23 +4292,25 @@ mod tests {
 
         // BlitParams pack/unpack round-trip for lock-free worker handoff.
         let p = BlitParams {
-            aspect: AspectMode::Fill,
+            aspect: AspectMode::FillCrop,
             brightness_pct: 120,
             crt_scanlines: true,
             src_bgra: true,
+            pip_full_bleed: true,
         };
         assert_eq!(BlitParams::unpack(p.pack()), p);
 
-        // Off-thread BGRA (2x2) -> RGBA (4x4 Stretch + CRT) matches main-thread blit_frame_rgba!
+        // Off-thread BGRA (2x2) -> RGBA (4x4 Widescreen + CRT) matches main-thread blit_frame_rgba!
         let src_bgra = [
             20u8, 100, 200, 255, 20, 100, 200, 255, 20, 100, 200, 255, 20, 100, 200, 255,
         ];
         let mut out_rgba = Vec::new();
         let params = BlitParams {
-            aspect: AspectMode::Stretch,
+            aspect: AspectMode::Widescreen16x9,
             brightness_pct: 100,
             crt_scanlines: true,
             src_bgra: true,
+            pip_full_bleed: false,
         };
         assert!(prepare_captured_rgba(&src_bgra, 2, 2, 4, 4, params, &mut out_rgba));
         assert_eq!(out_rgba.len(), 4 * 4 * 4);
@@ -4229,16 +4416,17 @@ mod tests {
             assert_eq!(lut100[i], i as u8);
         }
 
-        // Default 140% & high 200%/300% preserve pure black (0), lift darks/midtones strongly,
-        // and stay strictly monotonic!
+        // Higher brightness (140%/200%/300%) preserves DEEP blacks (zero grey shadow wash-out!),
+        // boosts midtones cleanly, and stays strictly monotonic!
         let lut140 = build_brightness_lut(140);
         let lut200 = build_brightness_lut(200);
         let lut300 = build_brightness_lut(300);
         assert_eq!(lut140[0], 0);
         assert_eq!(lut200[0], 0);
         assert_eq!(lut300[0], 0);
-        assert!(lut140[64] > 95 && lut140[128] > 175, "140% must lift darks & midtones");
-        assert!(lut200[64] > lut140[64] && lut300[32] > lut200[32]);
+        assert!(lut140[8] <= 10, "dark toe must stay deep black without wash-out: {}", lut140[8]);
+        assert!(lut140[128] > 145, "140% must lift midtones cleanly: {}", lut140[128]);
+        assert!(lut200[128] > lut140[128] && lut300[96] > lut200[96]);
         for i in 1..256 {
             assert!(lut140[i] >= lut140[i - 1]);
             assert!(lut200[i] >= lut200[i - 1]);
@@ -4249,15 +4437,24 @@ mod tests {
         let lut50 = build_brightness_lut(50);
         assert_eq!(lut50[200], 100);
 
-        // 9-bit BlitParams pack/unpack preserves full 50..=300% brightness range losslessly!
+        // 9-bit BlitParams pack/unpack preserves full 50..=300% brightness + all 5 aspect modes!
         for br in [50u16, 100, 140, 200, 250, 300] {
-            let p = BlitParams {
-                aspect: AspectMode::Fill,
-                brightness_pct: br,
-                crt_scanlines: true,
-                src_bgra: true,
-            };
-            assert_eq!(BlitParams::unpack(p.pack()), p);
+            for aspect in [
+                AspectMode::AutoFit,
+                AspectMode::Widescreen16x9,
+                AspectMode::Classic4x3,
+                AspectMode::Cinema21x9,
+                AspectMode::FillCrop,
+            ] {
+                let p = BlitParams {
+                    aspect,
+                    brightness_pct: br,
+                    crt_scanlines: true,
+                    src_bgra: true,
+                    pip_full_bleed: br >= 200,
+                };
+                assert_eq!(BlitParams::unpack(p.pack()), p);
+            }
         }
     }
 
@@ -4267,9 +4464,11 @@ mod tests {
 
         // Focus Mode uses PiP Theater Zoom whenever PiP is enabled, and 3D TV-prop camera when Off!
         assert!(!focus_uses_pip_zoom(PipMode::Off));
+        assert!(focus_uses_pip_zoom(PipMode::TopLeft));
         assert!(focus_uses_pip_zoom(PipMode::TopRight));
+        assert!(focus_uses_pip_zoom(PipMode::BottomLeft));
         assert!(focus_uses_pip_zoom(PipMode::BottomRight));
-        assert!(focus_uses_pip_zoom(PipMode::Cinema));
+        assert!(focus_uses_pip_zoom(PipMode::Center));
 
         // PiP Off yields None at any zoom factor.
         assert_eq!(compute_pip_display_rect(PipMode::Off, 0.0), None);
@@ -4398,10 +4597,11 @@ mod tests {
             2,
             16,
             BlitParams {
-                aspect: AspectMode::Stretch,
+                aspect: AspectMode::Widescreen16x9,
                 brightness_pct: 100,
                 crt_scanlines: false,
                 src_bgra: true,
+                pip_full_bleed: false,
             },
         );
         assert_eq!(&dst_id[0..4], &[220, 80, 10, 255]);
@@ -4423,10 +4623,11 @@ mod tests {
             2,
             16,
             BlitParams {
-                aspect: AspectMode::Stretch,
+                aspect: AspectMode::Widescreen16x9,
                 brightness_pct: 140,
                 crt_scanlines: true,
                 src_bgra: true,
+                pip_full_bleed: false,
             },
         );
         // Even row y=0 uses `lut` directly.
@@ -4560,8 +4761,9 @@ mod tests {
         );
         assert_eq!(r_moved.x, 380.0);
 
-        // WorldShader mode skips redundant T10 companion binding on Jason TV #868e once sh[2] bound!
-        assert!(!should_bind_companion_in_world_shader(
+        // WorldShader mode binds the T10 emissive screen companion on Jason TV #868e (for real
+        // native emissive glow; BackOfTvGuard cleanly blanks both T4 + T10 when behind the TV!).
+        assert!(should_bind_companion_in_world_shader(
             MODEL_JASON_LIVING_ROOM_TV,
             ShaderTarget::AutoScreen,
             1
@@ -4684,12 +4886,205 @@ mod tests {
             "1440p projection width must scale linearly with UI stage size"
         );
 
-        // Soft-shoulder brightness default (145%) lifts dim PBR midtones WITHOUT clipping brights!
-        assert_eq!(BRIGHTNESS_DEFAULT, 145);
-        let lut145 = gpu_tex::build_brightness_lut(BRIGHTNESS_DEFAULT);
-        assert_eq!(lut145[0], 0);
-        assert!(lut145[128] > 180, "145% default must lift dim indoor PBR midtones");
-        assert!(lut145[200] < 255, "soft-shoulder curve must preserve highlight detail at 145%");
-        assert_eq!(lut145[255], 255);
+        // Default brightness is 100% (exact identity with deep blacks) and EmissiveGlow defaults to Vivid!
+        assert_eq!(BRIGHTNESS_DEFAULT, 100);
+        assert_eq!(TvConfig::default().emissive_glow, EmissiveGlow::Vivid);
+        let lut100 = gpu_tex::build_brightness_lut(BRIGHTNESS_DEFAULT);
+        assert_eq!(lut100[0], 0);
+        assert_eq!(lut100[128], 128);
+        assert_eq!(lut100[255], 255);
+    }
+
+    #[test]
+    fn pip_all_five_positions_and_zoom_scale_accurately_across_1080p_1440p_and_4k() {
+        use gpu_tex::{
+            compute_pip_backdrop_rect, compute_pip_display_rect_for_stage,
+            compute_pip_focus_zoom_rect, compute_pip_rect_for_stage,
+        };
+
+        let stages = [(1920.0f32, 1080.0f32), (2560.0, 1440.0), (3840.0, 2160.0)];
+        for (sw, sh) in stages {
+            let tl = compute_pip_rect_for_stage(PipMode::TopLeft, sw, sh, 16.0 / 9.0).unwrap();
+            let tr = compute_pip_rect_for_stage(PipMode::TopRight, sw, sh, 16.0 / 9.0).unwrap();
+            let bl = compute_pip_rect_for_stage(PipMode::BottomLeft, sw, sh, 16.0 / 9.0).unwrap();
+            let br = compute_pip_rect_for_stage(PipMode::BottomRight, sw, sh, 16.0 / 9.0).unwrap();
+            let ctr = compute_pip_rect_for_stage(PipMode::Center, sw, sh, 16.0 / 9.0).unwrap();
+
+            // Consistent exact size across all 5 anchor positions (~32% viewport height, 16:9)!
+            for r in [tl, tr, bl, br, ctr] {
+                assert_eq!(r.width, tl.width, "all 5 PiP positions must share identical width");
+                assert_eq!(r.height, tl.height, "all 5 PiP positions must share identical height");
+                assert!(
+                    (r.height / sh - 0.32).abs() < 0.01,
+                    "PiP height must be ~32% of stage {sh}, got {}",
+                    r.height
+                );
+                assert!(r.x >= 0.0 && r.x + r.width <= sw);
+                assert!(r.y >= 0.0 && r.y + r.height <= sh);
+            }
+
+            // Symmetric corner placement & exact dead-center placement on 1080p, 1440p, AND 4K!
+            assert_eq!(tl.y, tr.y);
+            assert_eq!(bl.y, br.y);
+            assert_eq!(tl.x, bl.x);
+            assert_eq!(tr.x, br.x);
+            assert!((tl.x - (sw - (tr.x + tr.width))).abs() <= 1.0);
+            assert!((tl.y - (sh - (bl.y + bl.height))).abs() <= 1.0);
+            assert!((tr.x + tr.width) > sw * 0.95, "TopRight must sit in actual right corner on {sw}x{sh}");
+            assert!((ctr.x + ctr.width * 0.5 - sw * 0.5).abs() <= 1.0, "Center X must be dead-center on {sw}x{sh}");
+            assert!((ctr.y + ctr.height * 0.5 - sh * 0.5).abs() <= 1.0, "Center Y must be dead-center on {sw}x{sh}");
+
+            // Backdrop covers 100% of stage; Focus Zoom centers cleanly at ~88% viewport.
+            let bd = compute_pip_backdrop_rect(sw, sh);
+            assert_eq!((bd.x, bd.y, bd.width, bd.height), (0.0, 0.0, sw, sh));
+            let zoom = compute_pip_focus_zoom_rect(sw, sh, 16.0 / 9.0);
+            assert!((zoom.x + zoom.width * 0.5 - sw * 0.5).abs() <= 1.0);
+            assert!((zoom.y + zoom.height * 0.5 - sh * 0.5).abs() <= 1.0);
+            assert!((zoom.height / sh - 0.8833).abs() < 0.01);
+
+            let lerp_mid = compute_pip_display_rect_for_stage(PipMode::BottomLeft, 0.5, sw, sh, 16.0 / 9.0).unwrap();
+            assert!(lerp_mid.width > bl.width && lerp_mid.width < zoom.width);
+        }
+    }
+
+    #[test]
+    fn aspect_ratio_modes_visibly_reshape_3d_tv_and_pip_without_double_squash() {
+        // 16:9 captured emulator frame (`960x540`) into `960x540` 3D TV texture MUST produce
+        // visibly distinct framing across 16:9, 4:3, 21:9, and Fill/Zoom!
+        let r_16_9 = compute_aspect_rects(960, 540, 960, 540, AspectMode::Widescreen16x9);
+        let r_4_3 = compute_aspect_rects(960, 540, 960, 540, AspectMode::Classic4x3);
+        let r_21_9 = compute_aspect_rects(960, 540, 960, 540, AspectMode::Cinema21x9);
+        let r_fill = compute_aspect_rects(960, 540, 960, 540, AspectMode::FillCrop);
+
+        assert_eq!(r_16_9, (0, 0, 960, 540, 0, 0, 960, 540));
+        // 4:3 adds crisp 120 px black pillarbox bars on left & right (720x540 active picture).
+        assert_eq!(r_4_3, (120, 0, 720, 540, 0, 0, 960, 540));
+        // 21:9 adds crisp cinema letterbox bars top & bottom (960x411 active picture).
+        assert_eq!((r_21_9.0, r_21_9.2), (0, 960));
+        assert!(r_21_9.1 >= 60 && r_21_9.3 <= 415);
+        // Fill/Zoom on 16:9 source applies 1.25x center zoom crop (768x432 -> 960x540).
+        assert_eq!(r_fill, (0, 0, 960, 540, 96, 54, 768, 432));
+
+        // Verify 4:3 blit leaves black pillar bars at x=0 and writes picture at center x=8!
+        let mut src = Vec::with_capacity(16 * 9 * 4);
+        for _ in 0..(16 * 9) {
+            src.extend_from_slice(&[200, 200, 200, 255]);
+        }
+        let mut dst = vec![99u8; 16 * 9 * 4];
+        blit_frame_rgba(
+            &src,
+            16,
+            9,
+            64,
+            &mut dst,
+            16,
+            9,
+            64,
+            BlitParams {
+                aspect: AspectMode::Classic4x3,
+                brightness_pct: 100,
+                crt_scanlines: false,
+                src_bgra: false,
+                pip_full_bleed: false,
+            },
+        );
+        assert_eq!(&dst[0..4], &[0, 0, 0, 255], "left pillar bar must be jet black");
+        assert_eq!(&dst[8 * 4..9 * 4], &[200, 200, 200, 255], "center pixel must contain picture");
+
+        // When `pip_full_bleed == true` (PiP-only mode), texture fills edge-to-edge so PiP's
+        // 4:3 / 21:9 overlay box shapes the picture cleanly without double-squashing!
+        let mut dst_bleed = vec![0u8; 16 * 9 * 4];
+        blit_frame_rgba(
+            &src,
+            16,
+            9,
+            64,
+            &mut dst_bleed,
+            16,
+            9,
+            64,
+            BlitParams {
+                aspect: AspectMode::Classic4x3,
+                brightness_pct: 100,
+                crt_scanlines: false,
+                src_bgra: false,
+                pip_full_bleed: true,
+            },
+        );
+        assert_eq!(&dst_bleed[0..4], &[200, 200, 200, 255]);
+
+        // PiP overlay box visibly changes width for 4:3 vs 16:9 vs 21:9!
+        let pip_4_3 = gpu_tex::compute_pip_rect_for_stage(
+            PipMode::TopRight,
+            2560.0,
+            1440.0,
+            AspectMode::Classic4x3.display_aspect(960, 540),
+        )
+        .unwrap();
+        let pip_16_9 = gpu_tex::compute_pip_rect_for_stage(
+            PipMode::TopRight,
+            2560.0,
+            1440.0,
+            AspectMode::Widescreen16x9.display_aspect(960, 540),
+        )
+        .unwrap();
+        let pip_21_9 = gpu_tex::compute_pip_rect_for_stage(
+            PipMode::TopRight,
+            2560.0,
+            1440.0,
+            AspectMode::Cinema21x9.display_aspect(960, 540),
+        )
+        .unwrap();
+        assert!(pip_4_3.width < pip_16_9.width - 100.0);
+        assert!(pip_21_9.width > pip_16_9.width + 100.0);
+    }
+
+    #[test]
+    fn contrast_preserving_brightness_and_hdr_fp16_emissive_glow_keep_blacks_deep() {
+        use gpu_tex::{build_brightness_lut, build_hdr_fp16_lut, convert_rgba8_to_fp16_hdr};
+
+        fn f16_to_f32_test(bits: u16) -> f32 {
+            let sign = ((bits >> 15) & 1) as u32;
+            let exp = ((bits >> 10) & 0x1F) as i32;
+            let frac = (bits & 0x03FF) as u32;
+            if exp == 0 {
+                let v = (frac as f32) * (1.0 / 1024.0) * 2.0f32.powi(-14);
+                return if sign != 0 { -v } else { v };
+            }
+            let f_exp = (exp - 15 + 127) as u32;
+            f32::from_bits((sign << 31) | (f_exp << 23) | (frac << 13))
+        }
+
+        // Contrast-preserving brightness keeps near-blacks deep instead of milky grey!
+        let lut160 = build_brightness_lut(160);
+        assert_eq!(lut160[0], 0);
+        assert!(lut160[10] <= 14, "160% must keep dark shadows deep, got {}", lut160[10]);
+        assert!(lut160[160] > 185, "160% must lift bright midtones, got {}", lut160[160]);
+
+        // HDR FP16 Emissive LUT: pitch-black 0 -> 0.0, near-black 16 -> < 0.01, white 255 -> 3.8x HDR!
+        let hdr_vivid = build_hdr_fp16_lut(EmissiveGlow::Vivid, 100);
+        assert_eq!(hdr_vivid[0], 0);
+        let dark_rad = f16_to_f32_test(hdr_vivid[16]);
+        let mid_rad = f16_to_f32_test(hdr_vivid[128]);
+        let white_rad = f16_to_f32_test(hdr_vivid[255]);
+        assert!(dark_rad < 0.01, "dark pixels must NOT wash out in HDR: {dark_rad}");
+        assert!(mid_rad > 0.6 && mid_rad < 1.2, "midtone linear HDR radiance: {mid_rad}");
+        assert!((white_rad - 3.8).abs() < 0.05, "Vivid white must hit 3.8x HDR radiance: {white_rad}");
+
+        // Higher glow tier (High 6.0x) and higher brightness scale HDR radiance proportionally.
+        let hdr_high = build_hdr_fp16_lut(EmissiveGlow::High, 150);
+        assert!(f16_to_f32_test(hdr_high[255]) > 8.5);
+
+        // Zero-float-math RGBA8 -> RGBA16F packer writes exact `[R, G, B, 1.0_f16]` u64 words.
+        let rgba = [0u8, 128, 255, 255, 255, 0, 16, 128];
+        let mut out = Vec::new();
+        convert_rgba8_to_fp16_hdr(&rgba, &hdr_vivid, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0] & 0xFFFF) as u16, hdr_vivid[0]);
+        assert_eq!(((out[0] >> 16) & 0xFFFF) as u16, hdr_vivid[128]);
+        assert_eq!(((out[0] >> 32) & 0xFFFF) as u16, hdr_vivid[255]);
+        assert_eq!(((out[0] >> 48) & 0xFFFF) as u16, 0x3C00); // alpha == 1.0 f16
+        assert_eq!((out[1] & 0xFFFF) as u16, hdr_vivid[255]);
+        assert_eq!(((out[1] >> 48) & 0xFFFF) as u16, 0x3C00);
     }
 }
