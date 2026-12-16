@@ -181,15 +181,9 @@
           <option value="high">High HDR Bloom (6.0×)</option>
         </select>
       </label>
-      <label>TV Render Mode
-        <select id="render_mode">
-          <option value="shader">3D TV Model (In-World — Recommended)</option>
-          <option value="focus_crisp">3D TV + Crisp Focus Overlay (Zero Ghosting in Focus Mode)</option>
-        </select>
-      </label>
       <label>Picture-in-Picture (Works With 3D TV)
         <select id="pip">
-          <option value="off">Off (In-World TV Only)</option>
+          <option value="off">Off (In-World 3D TV Only)</option>
           <option value="top_left">Top-Left Corner</option>
           <option value="top_right">Top-Right Corner</option>
           <option value="bottom_left">Bottom-Left Corner</option>
@@ -215,7 +209,11 @@
       <label class="switch"><input id="crt_scanlines" type="checkbox"> Retro CRT Scanlines</label>
       <label class="switch"><input id="auto_lock" type="checkbox"> Auto-Lock Nearest TV</label>
       <label class="switch"><input id="auto_power_on" type="checkbox"> Auto Power On at Launch (default Off)</label>
+      <label class="switch"><input id="focus_theater_overlay" type="checkbox"> Focus Theater 2D Overlay (Opt-In — expands PiP when PiP is enabled)</label>
     </div>
+    <p class="row-desc" style="margin:8px 0 0;">
+      <strong>Focus / Zoom Mode:</strong> zooms straight onto the real 3D TV screen with zero 2D overlay when Picture-in-Picture is Off. Enable <code>Focus Theater 2D Overlay</code> only if you want Focus Mode to expand an active PiP window into a centered 88% theater view.
+    </p>
   </div>
 
   <div class="actions">
@@ -250,7 +248,6 @@
     $('aspect').value = rawAspect === 'stretch' ? '16:9' : (['fit', '16:9', '4:3', '21:9', 'fill'].includes(rawAspect) ? rawAspect : 'fit');
     const rawGlow = String(m.emissive_glow || 'vivid').toLowerCase();
     $('emissive_glow').value = ['off', 'soft', 'vivid', 'high'].includes(rawGlow) ? rawGlow : 'vivid';
-    $('render_mode').value = m.render_mode === 'focus_crisp' ? 'focus_crisp' : 'shader';
     const rawPip = String(m.pip || 'off').toLowerCase();
     $('pip').value = rawPip === 'cinema' ? 'center' : (['off', 'top_left', 'top_right', 'bottom_left', 'bottom_right', 'center'].includes(rawPip) ? rawPip : 'off');
     $('slideshow_secs').value = String(m.slideshow_secs ?? 10);
@@ -261,6 +258,7 @@
     $('crt_scanlines').checked = m.crt_scanlines === true || m.crt_scanlines === 'true';
     $('auto_lock').checked = m.auto_lock !== false && m.auto_lock !== 'false';
     $('auto_power_on').checked = m.auto_power_on === true || m.auto_power_on === 'true';
+    $('focus_theater_overlay').checked = m.focus_theater_overlay === true || m.focus_theater_overlay === 'true';
     syncChips();
   }
 
@@ -280,7 +278,8 @@
     const next = Object.assign({}, loaded);
     next.mod = Object.assign({}, loaded.mod || {}, {
       auto_power_on: $('auto_power_on').checked,
-      render_mode: $('render_mode').value,
+      render_mode: 'shader',
+      focus_theater_overlay: $('focus_theater_overlay').checked,
       hide_back_of_tv: $('hide_back_of_tv').checked,
       source: $('source').value,
       channel: $('channel').value,

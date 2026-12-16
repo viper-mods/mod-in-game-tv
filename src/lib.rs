@@ -29,6 +29,7 @@ use viper::camera::Camera;
 use viper::controls;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
 use viper::query::Hits;
+#[cfg(test)]
 use viper::textures::ImageRect;
 use viper::{Error, Flow, Game, Mod, Result, Vec3};
 use viper_rt::math;
@@ -45,11 +46,13 @@ use gpu_tex::{
 use media::{MediaKind, MediaLibrary};
 use tv_target::{
     compute_focus_camera_with_clearance, desired_focus_distance, find_companion_for_tv,
-    is_raycast_occluded, project_tv_front_screen_sized, resolve_tv_front_normal, scan_nearby_tvs,
-    should_blank_back_of_tv, should_upgrade_or_rebind_tv, stabilize_projected_rect,
-    try_revalidate_cached_tv, tv_front_bezel_corners, ActiveTvBinding, BindingHealth,
-    FocusClearance, SafehouseSpot, ShaderTarget, TvCandidate, TvRenderMode, FOCUS_WALL_MARGIN_M,
-    POOL_BUILDING, SAFEHOUSE_SPOTS,
+    resolve_tv_front_normal, scan_nearby_tvs, should_blank_back_of_tv, should_upgrade_or_rebind_tv,
+    try_revalidate_cached_tv, ActiveTvBinding, BindingHealth, FocusClearance, SafehouseSpot,
+    ShaderTarget, TvCandidate, TvRenderMode, FOCUS_WALL_MARGIN_M, POOL_BUILDING, SAFEHOUSE_SPOTS,
+};
+#[cfg(test)]
+use tv_target::{
+    is_raycast_occluded, project_tv_front_screen_sized, stabilize_projected_rect,
 };
 use vsrf::{VsrfConsumer, VsrfFrame};
 
@@ -82,29 +85,30 @@ const FOCUS_PIP_ON_HINT: &str =
     "Focus / Emulator Pass-Through ON (PiP Zoom) — Press Esc or hold L3+R3 to exit";
 const FOCUS_OFF_MSG: &str = "Focus / Emulator Pass-Through OFF";
 
-/// Pure decision helper: when Picture-in-Picture is active (`mode != PipMode::Off`), Focus /
-/// Emulator Pass-Through Mode zooms the PiP screen to a centered 88% Theater overlay instead of
-/// aiming the 3D world camera at a TV prop!
+/// Pure decision helper: Focus / Emulator Pass-Through Mode expands Picture-in-Picture into a
+/// centered 88% 2D Theater overlay ONLY when BOTH Picture-in-Picture is explicitly enabled
+/// (`mode != PipMode::Off`) AND the user explicitly opted into `focus_theater_overlay` (default
+/// `false`).
+///
+/// When PiP is Off (or `focus_theater_overlay` is Off), Focus Mode ALWAYS zooms the 3D camera
+/// onto the real 3D TV prop so the player views the live picture directly on the 3D TV screen with
+/// ZERO 2D overlay!
 #[inline]
-pub const fn focus_uses_pip_zoom(mode: PipMode) -> bool {
-    !matches!(mode, PipMode::Off)
+pub const fn focus_uses_pip_zoom(mode: PipMode, focus_theater_overlay: bool) -> bool {
+    !matches!(mode, PipMode::Off) && focus_theater_overlay
 }
 
-/// Pure decision helper: the post-TAA Crisp Screen overlay is NEVER allowed to float over the
-/// 3rd-person HUD while walking around — it activates ONLY when the user explicitly selected
-/// [`TvRenderMode::FocusCrisp`], Focus Mode is active, PiP is off, AND the Focus Camera has
-/// finished gliding (`focus_cam_settled == true`) so the screen stays rock-solid pixel-locked!
+/// Pure decision helper: Focus Mode NEVER draws a 2D world-projected PiP-style overlay on top of
+/// the 3D TV screen when PiP is not selected. Returns `false` unconditionally so stale legacy
+/// `render_mode = "focus_crisp"` configs can never pop a giant 2D overlay over the zoomed 3D TV!
 #[inline]
 pub const fn should_show_focus_crisp_overlay(
-    render_mode: TvRenderMode,
-    focus_mode: bool,
-    pip_active: bool,
-    focus_cam_settled: bool,
+    _render_mode: TvRenderMode,
+    _focus_mode: bool,
+    _pip_active: bool,
+    _focus_cam_settled: bool,
 ) -> bool {
-    matches!(render_mode, TvRenderMode::FocusCrisp)
-        && focus_mode
-        && !pip_active
-        && focus_cam_settled
+    false
 }
 
 #[cfg(not(test))]
@@ -527,6 +531,9 @@ impl TvSource {
 pub struct TvConfig {
     pub auto_power_on: bool,
     pub render_mode: TvRenderMode,
+    /// Opt-in (default `false`): when Picture-in-Picture is enabled, expand PiP into a centered
+    /// 88% 2D Theater overlay during Focus Mode. NEVER activates when PiP is Off!
+    pub focus_theater_overlay: bool,
     pub hide_back_of_tv: bool,
     pub emissive_glow: EmissiveGlow,
     pub source: TvSource,
@@ -549,6 +556,7 @@ impl Default for TvConfig {
         Self {
             auto_power_on: false,
             render_mode: TvRenderMode::WorldShader,
+            focus_theater_overlay: false,
             hide_back_of_tv: true,
             emissive_glow: EmissiveGlow::Vivid,
             source: TvSource::Channel,
@@ -577,6 +585,9 @@ impl TvConfig {
         }
         if let Some(v) = s.get("render_mode") {
             c.render_mode = TvRenderMode::parse(&v);
+        }
+        if let Some(v) = s.get_bool("focus_theater_overlay") {
+            c.focus_theater_overlay = v;
         }
         if let Some(v) = s.get_bool("hide_back_of_tv") {
             c.hide_back_of_tv = v;
@@ -630,6 +641,7 @@ impl TvConfig {
         let s = g.settings();
         let _ = s.set("auto_power_on", self.auto_power_on);
         let _ = s.set("render_mode", self.render_mode.key());
+        let _ = s.set("focus_theater_overlay", self.focus_theater_overlay);
         let _ = s.set("hide_back_of_tv", self.hide_back_of_tv);
         let _ = s.set("emissive_glow", self.emissive_glow.key());
         let _ = s.set("source", self.source.key());
@@ -672,11 +684,8 @@ struct TvState {
     binding: Option<ActiveTvBinding>,
     /// Authoritative room-facing horizontal front normal for the currently bound TV prop
     /// (resolved once on lock via canonical `-basis[1]` + `T10` offset + raycast room clearance
-    /// + `focus_flip_side`), used by Front-Only Back-of-TV Gating and `FocusCrisp`!
+    /// + `focus_flip_side`), used by Front-Only Back-of-TV Gating and the 3D Focus Camera!
     resolved_front_normal: Vec3,
-    world_screen_rect: Option<ImageRect>,
-    world_occluded: bool,
-    last_occlusion_check_ms: u64,
     /// Last successfully bound TV entity for O(1) `< 0.2 ms` re-lock when toggling TV Power ON.
     cached_tv: Option<TvCandidate>,
     candidates: Vec<TvCandidate>,
@@ -742,9 +751,6 @@ impl TvState {
             hdr_lut_key,
             binding: None,
             resolved_front_normal: Vec3::new(0.0, 1.0, 0.0),
-            world_screen_rect: None,
-            world_occluded: false,
-            last_occlusion_check_ms: 0,
             cached_tv: None,
             candidates: Vec::new(),
             cand_cursor: 0,
@@ -935,18 +941,6 @@ impl TvState {
         );
     }
 
-    fn set_render_mode(&mut self, g: &Game<'_>, mode: TvRenderMode) {
-        if self.cfg.render_mode == mode {
-            return;
-        }
-        self.cfg.render_mode = mode;
-        self.cfg.save_to_settings(g);
-        self.surface.hide_world_screen(g);
-        self.world_screen_rect = None;
-        self.world_occluded = false;
-        self.last_occlusion_check_ms = 0;
-    }
-
     /// Attempts an O(1) `< 0.2 ms` re-lock onto the last validated TV entity without scanning any
     /// entity pools (used when toggling `TV Power` OFF -> ON right in front of Jason's TV!).
     fn try_relock_cached_tv(&mut self, g: &Game<'_>) -> bool {
@@ -1002,8 +996,6 @@ impl TvState {
             self.capture_was_active = false;
             self.last_capture_rx_ms = 0;
             self.capture_resumed_ms = 0;
-            self.world_screen_rect = None;
-            self.world_occluded = false;
             self.exit_focus(g);
             self.capturer.stop();
             self.restore_tv();
@@ -1107,9 +1099,6 @@ impl TvState {
         }
         self.restore_tv();
         self.surface.hide_world_screen(g);
-        self.world_screen_rect = None;
-        self.world_occluded = false;
-        self.last_occlusion_check_ms = 0;
         let mut target = Self::saved_shader_target(g, cand.model_hash);
         if let ShaderTarget::Single(idx) = target {
             if idx >= cand.shader_count {
@@ -1570,8 +1559,6 @@ impl TvState {
 
     fn set_flip_focus_side(&mut self, g: &Game<'_>, flip: bool) {
         self.focus_flip_side = flip;
-        self.world_screen_rect = None;
-        self.last_occlusion_check_ms = 0;
         let mh = self
             .locked_tv_candidate()
             .map(|c| c.model_hash)
@@ -1598,8 +1585,6 @@ impl TvState {
         }
         self.manual_lock = false;
         self.cached_tv = None;
-        self.world_screen_rect = None;
-        self.world_occluded = false;
         self.surface.hide_world_screen(g);
         self.last_scan_pos = None;
         if self.tv_power {
@@ -1636,10 +1621,11 @@ impl TvState {
         self.last_focus_hint_ms = now;
         let _ = controls::disable_all_for(g, 250);
 
-        if focus_uses_pip_zoom(self.cfg.pip) {
-            // Picture-in-Picture is active: smoothly zoom the PiP screen to a centered 88% Theater
-            // viewport with full emulator controller pass-through instead of aiming the 3D camera
-            // at an in-world TV prop!
+        self.surface.hide_world_screen(g);
+        if focus_uses_pip_zoom(self.cfg.pip, self.cfg.focus_theater_overlay) {
+            // Opt-in Focus Theater 2D Overlay (requires BOTH PiP enabled AND `focus_theater_overlay`):
+            // smoothly zoom the PiP screen to a centered 88% Theater viewport with full emulator
+            // controller pass-through instead of aiming the 3D camera at an in-world TV prop!
             if !self.tv_power {
                 self.set_power(g, true);
             }
@@ -1658,7 +1644,17 @@ impl TvState {
             return;
         }
 
-        viper::log!("in-game-tv: focus/emulator pass-through ON (Esc or hold L3+R3 0.65s to exit)");
+        // Default path (and ALWAYS when PiP is Off!): NEVER draw any 2D PiP / Theater overlay over
+        // the TV — zoom the 3D camera directly onto the real 3D TV screen!
+        self.pip_zoom_from = 0.0;
+        self.pip_zoom_cur = 0.0;
+        self.pip_zoom_target = 0.0;
+        if self.cfg.pip == PipMode::Off {
+            self.surface.hide_pip(g);
+        } else {
+            self.sync_pip_now(g, self.tv_power, 0.0);
+        }
+        viper::log!("in-game-tv: focus/emulator pass-through ON (3D TV — Esc or hold L3+R3 0.65s to exit)");
         // Position a level, eye-height viewing camera directly in front of the TV's true 3D screen
         // center, auto-oriented to the player's side and clamped safely inside room walls/windows.
         self.apply_focus_camera(g, 380, true);
@@ -1683,7 +1679,6 @@ impl TvState {
             let _ = g.stop_rendering_cameras(300);
             cam.destroy();
         }
-        self.world_screen_rect = None;
         self.surface.hide_world_screen(g);
         viper::log!("in-game-tv: focus/emulator pass-through OFF");
     }
@@ -2023,13 +2018,25 @@ impl TvState {
             self.capturer.set_effective_fps(target_fps);
         }
 
-        // Drive smooth 60 FPS PiP Focus Zoom animation even between video upload ticks.
-        let (pip_zoom, pip_animating) = self.current_pip_zoom(now);
+        // Drive smooth 60 FPS PiP Focus Zoom animation ONLY when PiP is active AND opt-in
+        // `focus_theater_overlay` is driving a zoom transition. When PiP is Off, force zoom to 0
+        // and guarantee NO 2D PiP / Theater overlay is visible!
+        if !pip_active {
+            self.pip_zoom_from = 0.0;
+            self.pip_zoom_cur = 0.0;
+            self.pip_zoom_target = 0.0;
+            self.surface.hide_pip(g);
+        }
+        let (pip_zoom, pip_animating) = if pip_active {
+            self.current_pip_zoom(now)
+        } else {
+            (0.0, false)
+        };
         if pip_active && pip_animating {
             self.sync_pip_now(g, true, pip_zoom);
         }
 
-        // Front-Only Back-of-TV Gating for the 3D TV model (`WorldShader` / `FocusCrisp`):
+        // Front-Only Back-of-TV Gating for the 3D TV model:
         // When the camera walks behind the TV's screen plane, instantly swap bound slots back to
         // their saved vanilla dark plastic texture (zero re-scan/re-bind cost!) so the live video
         // NEVER appears on the back of the TV; restore live video instantaneously when in front!
@@ -2052,71 +2059,9 @@ impl TvState {
             }
         }
 
-        // Optional Crisp Focus Overlay (`TvRenderMode::FocusCrisp`):
-        // NEVER floats on the 3rd-person HUD while walking around! Activates ONLY while Focus Mode
-        // is active, PiP is Off, and the Focus Camera has finished gliding (`!cam.is_blending()`)
-        // so the screen is dead-center, stationary, pixel-locked, zero-ghosting, and zero-churn!
-        let focus_cam_settled = self
-            .focus_cam
-            .is_some_and(|c| c.exists() && !c.is_blending());
-        let focus_crisp_active = should_show_focus_crisp_overlay(
-            self.cfg.render_mode,
-            self.focus_mode,
-            pip_active,
-            focus_cam_settled,
-        ) && dist_now.is_some_and(|d| d <= TV_ACTIVE_MAX_DIST_M);
-        if focus_crisp_active {
-            if let Some(cand) = self.binding.as_ref().map(|b| &b.candidate) {
-                let front_n = self.resolved_front_normal;
-                let (front_center, _) = tv_front_bezel_corners(
-                    cand.world_center,
-                    front_n,
-                    cand.width_m(),
-                    cand.height_m(),
-                );
-                if self.last_occlusion_check_ms == 0
-                    || now.saturating_sub(self.last_occlusion_check_ms) >= 150
-                {
-                    self.last_occlusion_check_ms = now;
-                    let probe_to = Vec3::new(
-                        front_center.x + front_n.x * 0.04,
-                        front_center.y + front_n.y * 0.04,
-                        front_center.z,
-                    );
-                    let hit = g
-                        .raycast(cam.position, probe_to, Hits::MAP, None)
-                        .ok()
-                        .flatten()
-                        .map(|h| h.position);
-                    self.world_occluded = is_raycast_occluded(cam.position, front_center, hit);
-                }
-                let (ui_w, ui_h) = current_ui_stage_size();
-                let projected = project_tv_front_screen_sized(
-                    cam,
-                    cand.world_center,
-                    front_n,
-                    cand.width_m(),
-                    cand.height_m(),
-                    ui_w,
-                    ui_h,
-                    self.world_occluded,
-                );
-                let stabilized = projected.map(|r| {
-                    let s = stabilize_projected_rect(self.world_screen_rect, r);
-                    self.world_screen_rect = Some(s);
-                    s
-                });
-                if stabilized.is_none() {
-                    self.world_screen_rect = None;
-                }
-                let _ = self.surface.sync_world_screen(g, stabilized);
-            } else {
-                self.surface.hide_world_screen(g);
-            }
-        } else {
-            self.world_screen_rect = None;
-            self.surface.hide_world_screen(g);
-        }
+        // Guarantee no 2D world-projected Scaleform overlay (`TV_WORLD_SCREEN_ID`) ever covers the
+        // real 3D TV screen on Focus / Zoom Mode!
+        self.surface.hide_world_screen(g);
 
         // Frame pacing:
         // - For `Capture` and `Vsrf`, the off-thread producer ALREADY paces frames to `target_fps`,
@@ -2165,7 +2110,7 @@ impl TvState {
         let want_rgba_bp = self.current_blit_params(false);
         let glow_tag = (self.cfg.emissive_glow as u32) << 16;
         let hdr_lut_opt = self.active_hdr_lut().copied();
-        let need_sdr = pip_active || focus_crisp_active || hdr_lut_opt.is_none();
+        let need_sdr = pip_active || hdr_lut_opt.is_none();
         let mut attempted_upload = false;
         let mut uploaded = false;
         let mut uploaded_gen: Option<FrameUploadGen> = None;
@@ -2503,7 +2448,7 @@ fn register(m: &mut Mod) {
         let mut s = st.borrow_mut();
         let on = s.toggle_focus(g);
         let msg = if on {
-            if focus_uses_pip_zoom(s.cfg.pip) {
+            if focus_uses_pip_zoom(s.cfg.pip, s.cfg.focus_theater_overlay) {
                 FOCUS_PIP_ON_HINT
             } else {
                 FOCUS_ON_HINT
@@ -2798,9 +2743,8 @@ impl TvMenu {
                     .description("Automatically lock onto the nearest TV prop when powered on."),
                 Row::toggle("Auto Power On at Launch", s.cfg.auto_power_on)
                     .description("Automatically power the TV on when GTA VI loads (OFF by default for 0 FPS overhead)."),
-                Row::action("TV Render Mode")
-                    .detail(s.cfg.render_mode.label())
-                    .description("3D TV Model = attached to the real 3D TV prop; + Crisp Focus Overlay = zero-ghosting post-TAA overlay ONLY while stationary in Focus Mode."),
+                Row::toggle("Focus Theater 2D Overlay", s.cfg.focus_theater_overlay)
+                    .description("Opt-in (OFF by default): when PiP is enabled, expand PiP to an 88% 2D Theater overlay in Focus Mode. Never shows when PiP is Off!"),
             ],
         )
     }
@@ -2914,6 +2858,35 @@ impl MenuHandler for TvMenu {
                             s.cfg.auto_power_on = on;
                             s.cfg.save_to_settings(g);
                         }
+                        (PAGE_PICTURE, 10) => {
+                            s.cfg.focus_theater_overlay = on;
+                            s.cfg.save_to_settings(g);
+                            if s.focus_mode {
+                                let tv_on = s.tv_power;
+                                if focus_uses_pip_zoom(s.cfg.pip, on) {
+                                    if let Some(cam) = s.focus_cam.take() {
+                                        let _ = g.stop_rendering_cameras(150);
+                                        cam.destroy();
+                                    }
+                                    s.pip_zoom_from = s.pip_zoom_cur;
+                                    s.pip_zoom_target = 1.0;
+                                    s.pip_zoom_start_ms = sys::now_ms();
+                                    s.sync_pip_now(g, tv_on, 1.0);
+                                } else {
+                                    s.pip_zoom_from = 0.0;
+                                    s.pip_zoom_cur = 0.0;
+                                    s.pip_zoom_target = 0.0;
+                                    if s.cfg.pip == PipMode::Off {
+                                        s.surface.hide_pip(g);
+                                    } else {
+                                        s.sync_pip_now(g, tv_on, 0.0);
+                                    }
+                                    if s.focus_cam.is_none() {
+                                        s.apply_focus_camera(g, 250, true);
+                                    }
+                                }
+                            }
+                        }
                         _ => {}
                     }
                     if let Some(msg) = power_toast {
@@ -2922,10 +2895,13 @@ impl MenuHandler for TvMenu {
                 }
                 if close_menu_for_focus {
                     menu.close();
-                    let hint = if focus_uses_pip_zoom(self.0.borrow().cfg.pip) {
-                        FOCUS_PIP_ON_HINT
-                    } else {
-                        FOCUS_ON_HINT
+                    let hint = {
+                        let s = self.0.borrow();
+                        if focus_uses_pip_zoom(s.cfg.pip, s.cfg.focus_theater_overlay) {
+                            FOCUS_PIP_ON_HINT
+                        } else {
+                            FOCUS_ON_HINT
+                        }
                     };
                     let _ = g.notify(hint);
                     return Ok(());
@@ -2995,7 +2971,6 @@ impl MenuHandler for TvMenu {
                 (PAGE_MAIN, 9) | (PAGE_TARGET, 4) => {
                     {
                         let mut s = self.0.borrow_mut();
-                        s.world_screen_rect = None;
                         s.restore_tv();
                         s.surface.hide_world_screen(g);
                         s.surface.hide_pip(g);
@@ -3282,7 +3257,7 @@ impl MenuHandler for TvMenu {
                         s.picture_dirty = true;
                         s.last_uploaded_gen = None;
                         let on = s.tv_power;
-                        let z = if s.focus_mode && focus_uses_pip_zoom(pip) {
+                        let z = if s.focus_mode && focus_uses_pip_zoom(pip, s.cfg.focus_theater_overlay) {
                             1.0
                         } else {
                             0.0
@@ -3293,16 +3268,6 @@ impl MenuHandler for TvMenu {
                         pip.label()
                     };
                     let _ = g.notify(&format!("Picture-in-Picture: {label}"));
-                    self.refresh_current_page(menu);
-                }
-                (PAGE_PICTURE, 10) => {
-                    let label = {
-                        let mut s = self.0.borrow_mut();
-                        let next = s.cfg.render_mode.next();
-                        s.set_render_mode(g, next);
-                        next.label()
-                    };
-                    let _ = g.notify(&format!("TV Render Mode: {label}"));
                     self.refresh_current_page(menu);
                 }
                 _ => {}
@@ -4462,13 +4427,17 @@ mod tests {
     fn pip_focus_zoom_expands_to_theater_and_skips_3d_prop_camera() {
         use gpu_tex::{compute_pip_display_rect, PIP_FOCUS_ZOOM_RECT};
 
-        // Focus Mode uses PiP Theater Zoom whenever PiP is enabled, and 3D TV-prop camera when Off!
-        assert!(!focus_uses_pip_zoom(PipMode::Off));
-        assert!(focus_uses_pip_zoom(PipMode::TopLeft));
-        assert!(focus_uses_pip_zoom(PipMode::TopRight));
-        assert!(focus_uses_pip_zoom(PipMode::BottomLeft));
-        assert!(focus_uses_pip_zoom(PipMode::BottomRight));
-        assert!(focus_uses_pip_zoom(PipMode::Center));
+        // Focus Mode uses PiP Theater Zoom ONLY when BOTH PiP is enabled AND the user explicitly
+        // opted into `focus_theater_overlay` (default OFF)!
+        assert!(!focus_uses_pip_zoom(PipMode::Off, false));
+        assert!(!focus_uses_pip_zoom(PipMode::Off, true));
+        assert!(!focus_uses_pip_zoom(PipMode::TopLeft, false));
+        assert!(!focus_uses_pip_zoom(PipMode::TopRight, false));
+        assert!(focus_uses_pip_zoom(PipMode::TopLeft, true));
+        assert!(focus_uses_pip_zoom(PipMode::TopRight, true));
+        assert!(focus_uses_pip_zoom(PipMode::BottomLeft, true));
+        assert!(focus_uses_pip_zoom(PipMode::BottomRight, true));
+        assert!(focus_uses_pip_zoom(PipMode::Center, true));
 
         // PiP Off yields None at any zoom factor.
         assert_eq!(compute_pip_display_rect(PipMode::Off, 0.0), None);
@@ -4712,15 +4681,14 @@ mod tests {
         use tv_target::should_bind_companion_in_world_shader;
         use viper::camera::CameraView;
 
-        // RenderMode defaults to WorldShader (true 3D TV model, NEVER floating on 3rd-person HUD!),
-        // migrates legacy `"crisp"` -> WorldShader, and supports opt-in `"focus_crisp"`.
+        // RenderMode defaults to WorldShader (true 3D TV model, NEVER floating on HUD or covering
+        // the 3D TV on Focus Mode!), and migrates legacy `"crisp"` & `"focus_crisp"` -> WorldShader.
         assert_eq!(TvConfig::default().render_mode, TvRenderMode::WorldShader);
+        assert!(!TvConfig::default().focus_theater_overlay);
         assert!(TvConfig::default().hide_back_of_tv);
         assert_eq!(TvRenderMode::parse("shader"), TvRenderMode::WorldShader);
         assert_eq!(TvRenderMode::parse("crisp"), TvRenderMode::WorldShader);
-        assert_eq!(TvRenderMode::parse("focus_crisp"), TvRenderMode::FocusCrisp);
-        assert_eq!(TvRenderMode::WorldShader.next(), TvRenderMode::FocusCrisp);
-        assert_eq!(TvRenderMode::FocusCrisp.next(), TvRenderMode::WorldShader);
+        assert_eq!(TvRenderMode::parse("focus_crisp"), TvRenderMode::WorldShader);
 
         // Wall occlusion: wall hit 1.5 m away blocks TV 3.0 m away -> occluded; hit on TV itself
         // (2.95 m) is NOT treated as an occluder!
@@ -4850,16 +4818,13 @@ mod tests {
     fn focus_crisp_overlay_never_floats_on_3rd_person_hud_and_scales_to_ui_size() {
         use viper::camera::CameraView;
 
-        // Default WorldShader NEVER activates the Scaleform HUD overlay.
+        // No 2D world-projected Scaleform overlay ever covers the 3D TV in Focus Mode or 3rd-person!
         assert!(!should_show_focus_crisp_overlay(TvRenderMode::WorldShader, false, false, false));
         assert!(!should_show_focus_crisp_overlay(TvRenderMode::WorldShader, true, false, true));
-
-        // FocusCrisp NEVER activates while walking around in 3rd-person (`focus_mode=false`),
-        // NEVER while PiP is active, and NEVER mid-camera-blend (`focus_cam_settled=false`)!
         assert!(!should_show_focus_crisp_overlay(TvRenderMode::FocusCrisp, false, false, true));
         assert!(!should_show_focus_crisp_overlay(TvRenderMode::FocusCrisp, true, true, true));
         assert!(!should_show_focus_crisp_overlay(TvRenderMode::FocusCrisp, true, false, false));
-        assert!(should_show_focus_crisp_overlay(TvRenderMode::FocusCrisp, true, false, true));
+        assert!(!should_show_focus_crisp_overlay(TvRenderMode::FocusCrisp, true, false, true));
 
         // Projection honors live UI stage dimensions (e.g. 2560x1440) rather than hardcoding 1080p!
         let tv = JASON_TV_WORLD_CENTER;
@@ -5086,5 +5051,58 @@ mod tests {
         assert_eq!(((out[0] >> 48) & 0xFFFF) as u16, 0x3C00); // alpha == 1.0 f16
         assert_eq!((out[1] & 0xFFFF) as u16, hdr_vivid[255]);
         assert_eq!(((out[1] >> 48) & 0xFFFF) as u16, 0x3C00);
+    }
+
+    #[test]
+    fn focus_mode_with_pip_off_and_default_config_never_shows_2d_overlay() {
+        use gpu_tex::compute_pip_display_rect_for_stage;
+
+        // Default config has PiP OFF and opt-in Focus Theater 2D Overlay OFF.
+        let cfg = TvConfig::default();
+        assert_eq!(cfg.pip, PipMode::Off);
+        assert!(!cfg.focus_theater_overlay);
+        assert_eq!(cfg.render_mode, TvRenderMode::WorldShader);
+
+        // Entering Focus Mode with default config + PiP OFF produces ZERO 2D PiP / Theater /
+        // WorldScreen overlay — player sees the live picture directly on the 3D TV model!
+        assert!(!focus_uses_pip_zoom(cfg.pip, cfg.focus_theater_overlay));
+        assert_eq!(
+            compute_pip_display_rect_for_stage(cfg.pip, 1.0, 2560.0, 1440.0, 16.0 / 9.0),
+            None
+        );
+        assert!(!should_show_focus_crisp_overlay(cfg.render_mode, true, false, true));
+
+        // Even if `focus_theater_overlay = true` OR a stale legacy `render_mode = "focus_crisp"`
+        // was saved, PiP OFF STILL produces ZERO 2D overlay on Focus Mode!
+        assert!(!focus_uses_pip_zoom(PipMode::Off, true));
+        assert_eq!(
+            compute_pip_display_rect_for_stage(PipMode::Off, 1.0, 3840.0, 2160.0, 16.0 / 9.0),
+            None
+        );
+        assert!(!should_show_focus_crisp_overlay(
+            TvRenderMode::parse("focus_crisp"),
+            true,
+            false,
+            true
+        ));
+
+        // Even with PiP enabled, Focus Mode stays on the 3D TV unless `focus_theater_overlay` is
+        // explicitly opted in!
+        for pip in [
+            PipMode::TopLeft,
+            PipMode::TopRight,
+            PipMode::BottomLeft,
+            PipMode::BottomRight,
+            PipMode::Center,
+        ] {
+            assert!(
+                !focus_uses_pip_zoom(pip, false),
+                "PiP {pip:?} must NOT expand into 2D Theater overlay without opt-in"
+            );
+            assert!(
+                focus_uses_pip_zoom(pip, true),
+                "PiP {pip:?} expands to 2D Theater overlay ONLY when opted in"
+            );
+        }
     }
 }

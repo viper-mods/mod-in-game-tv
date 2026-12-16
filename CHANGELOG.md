@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.13
+
+- **Fixed: Focus / Zoom Mode No Longer Draws a Giant 2D PiP Overlay Over the 3D TV When PiP Is Off**:
+  - Retired the legacy `FocusCrisp` (`TV_WORLD_SCREEN_ID`) 2D Scaleform overlay over the 3D TV and automatically migrated any stale `render_mode = "focus_crisp"` configs back to the true 3D TV model (`WorldShader`), so zooming in on the TV with PiP Off ALWAYS shows the live HDR picture directly on the 3D TV glass with zero 2D overlay!
+  - Made the centered 88% **Focus Theater 2D Overlay** strictly **opt-in** (`focus_theater_overlay`, **OFF by default** in both the in-game menu and `viper_in_game_tv.ui.html`), and strictly gated so it **NEVER** triggers when Picture-in-Picture is Off.
+
 ## v0.1.12
 
 - **Fixed Picture-in-Picture Positioning & Sizing Across 1080p, 1440p, and 4K + All 5 Positions**:
