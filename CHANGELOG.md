@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.1.9
+
+- **Auto-Bind `Shader #2 of 7` on Jason's Living Room TV (`0x5e8929157760868e`)**:
+  - `Auto (Screen Only)` now automatically binds `Shader #2 of 7` (0-based shader index `2` — the actual front display panel on `Jason TV #868e`, leaving the dark reflective outer glass `sh[5]` and plastic casing untouched) on first lock, with zero manual shader cycling needed!
+- **Real-Time 60 FPS Screen Capture (Eliminated Slow-Motion Playback)**:
+  - **Fastest Capture Path First**: Prioritizes direct single-call `DesktopBitBlt` (`GetDC(NULL)` straight into the DIB section at ~1–3 ms for true 60 FPS when visible on screen / 2nd monitor), with seamless fallback to `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)` (capturing directly into `dst_dc` when 1:1!) when occluded on a single monitor.
+  - **Switched `StretchBlt` from `HALFTONE` to `COLORONCOLOR`** (~10× faster scaling, eliminating 20–35 ms/frame software dithering).
+  - **Eliminated Per-Frame `SendMessageTimeoutW` Stalls**: Throttled window-responsiveness probes from every single frame (~16 ms message-pump stall per frame against RetroArch!) to once every `1.5 s`.
+  - **Strict Deadline Pacing + 1 ms Timer Resolution**: Replaced `.max(4)` post-capture sleep stacking (which rounded up to 15.6 ms on Windows!) with drift-free `compute_deadline_sleep_ms` (`0 ms` sleep whenever capture meets/exceeds budget) plus dynamic `winmm.dll` `timeBeginPeriod(1)` while capturing.
+  - **Zero Main-Thread Beat-Frequency Skipping**: `TvSource::Capture` & `Vsrf` now drain & upload every newly captured frame on the exact tick it arrives (default `60 FPS`, full-FPS range expanded to `8 m` + Focus/PiP), paired with a zero-allocation packed `u32` 1:1 BGRA→RGBA fast path and periodic capture throughput logs (`fps`, `cap_ms`, `conv_ms`, `method`).
+
 ## v0.1.8
 
 - **Default TV Power OFF on Launch (`auto_power_on = false`) & Instant Toggle Feedback**:

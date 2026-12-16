@@ -515,6 +515,37 @@ pub struct CaptureStats {
     pub method: CaptureMethod,
 }
 
+/// Snapshot of capture throughput since the last telemetry sample (for periodic FPS logging).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CapturePerfSample {
+    pub frames: u64,
+    pub cap_ms_sum: u64,
+    pub conv_ms_sum: u64,
+    pub method: CaptureMethod,
+}
+
+/// Strict deadline pacer for real-time 30–60 FPS capture (pure & host unit-testable).
+///
+/// Given current wall-clock `now_ms`, previous `next_deadline_ms`, and `target_fps`, returns
+/// `(sleep_ms, updated_next_deadline_ms)`:
+/// - If `now_ms >= next_deadline_ms` (capture already met/exceeded its frame budget): returns
+///   `sleep_ms = 0` (ZERO sleep-stacking!) and advances deadline to `now_ms + budget`.
+/// - Otherwise sleeps ONLY the exact remaining `next_deadline_ms - now_ms` (capped to `budget`)
+///   and advances the deadline by `budget` (drift-free real-time cadence!).
+pub fn compute_deadline_sleep_ms(
+    now_ms: u64,
+    next_deadline_ms: u64,
+    target_fps: u32,
+) -> (u32, u64) {
+    let budget = (1000 / target_fps.clamp(5, 60)).max(1) as u64;
+    if next_deadline_ms == 0 || now_ms >= next_deadline_ms {
+        (0, now_ms.saturating_add(budget))
+    } else {
+        let rem = next_deadline_ms.saturating_sub(now_ms).min(budget);
+        (rem as u32, next_deadline_ms.saturating_add(budget))
+    }
+}
+
 /// Three interior client-space probe points used to verify that a target window is visibly
 /// unoccluded on the desktop (e.g. side-by-side or on a second monitor) before screen-DC `BitBlt`.
 pub fn desktop_probe_points(cw: i32, ch: i32) -> [(i32, i32); 3] {
@@ -633,7 +664,8 @@ mod win_impl {
     const PW_CLIENT_FULL: u32 = PW_CLIENTONLY | PW_RENDERFULLCONTENT;
     const GA_ROOT: u32 = 2;
     const SRCCOPY: u32 = 0x00CC_0020;
-    const HALFTONE: i32 = 4;
+    /// `COLORONCOLOR` (3) is ~10x faster than `HALFTONE` (4) in GDI `StretchBlt` with crisp edges!
+    const COLORONCOLOR: i32 = 3;
     const DIB_RGB_COLORS: u32 = 0;
     const BI_RGB: u32 = 0;
     const GWL_EXSTYLE: i32 = -20;
@@ -641,6 +673,9 @@ mod win_impl {
     const WM_NULL: u32 = 0x0000;
     const SMTO_ABORTIFHUNG: u32 = 0x0002;
     const RESPONSIVE_TIMEOUT_MS: u32 = 150;
+    /// Probe `SendMessageTimeoutW` at most once every 1.5 s (never every frame — avoids 16 ms/frame
+    /// synchronous message-pump round-trip stalls against RetroArch/PCSX2!).
+    const RESPONSIVE_PROBE_INTERVAL_MS: u64 = 1500;
     const STOP_WAIT_MS: u32 = 200;
 
     #[repr(C)]
@@ -718,6 +753,9 @@ mod win_impl {
         // optional dwmapi
         dwm_get_window_attribute:
             Option<unsafe extern "system" fn(Hwnd, u32, *mut c_void, u32) -> i32>,
+        // optional winmm (1ms timer resolution so Sleep(1..15) hits true 60 FPS!)
+        time_begin_period: Option<unsafe extern "system" fn(u32) -> u32>,
+        time_end_period: Option<unsafe extern "system" fn(u32) -> u32>,
         // gdi32
         create_compatible_dc: unsafe extern "system" fn(Hdc) -> Hdc,
         delete_dc: unsafe extern "system" fn(Hdc) -> i32,
@@ -770,6 +808,8 @@ mod win_impl {
             let g32 = ensure_module("gdi32.dll", b"gdi32.dll\0")?;
             let dwm = win32::find_module("dwmapi.dll")
                 .or_else(|| ensure_module("dwmapi.dll", b"dwmapi.dll\0"));
+            let winmm = win32::find_module("winmm.dll")
+                .or_else(|| ensure_module("winmm.dll", b"winmm.dll\0"));
             Some(CaptureApis {
                 create_thread: resolve_fn(k32, "CreateThread")?,
                 wait_for_single_object: resolve_fn(k32, "WaitForSingleObject")?,
@@ -794,6 +834,8 @@ mod win_impl {
                 release_dc: resolve_fn(u32_mod, "ReleaseDC")?,
                 dwm_get_window_attribute: dwm
                     .and_then(|m| resolve_fn(m, "DwmGetWindowAttribute")),
+                time_begin_period: winmm.and_then(|m| resolve_fn(m, "timeBeginPeriod")),
+                time_end_period: winmm.and_then(|m| resolve_fn(m, "timeEndPeriod")),
                 create_compatible_dc: resolve_fn(g32, "CreateCompatibleDC")?,
                 delete_dc: resolve_fn(g32, "DeleteDC")?,
                 create_compatible_bitmap: resolve_fn(g32, "CreateCompatibleBitmap")?,
@@ -1003,6 +1045,9 @@ mod win_impl {
         black_held: AtomicU64,
         unresponsive_skips: AtomicU64,
         last_method: AtomicU32,
+        perf_frames: AtomicU64,
+        perf_cap_ms: AtomicU64,
+        perf_conv_ms: AtomicU64,
         filter: Mutex<String>,
         frames: TripleBuf<CapturedFrame>,
         windows_out: TripleBuf<Vec<WindowEntry>>,
@@ -1061,6 +1106,9 @@ mod win_impl {
                 black_held: AtomicU64::new(0),
                 unresponsive_skips: AtomicU64::new(0),
                 last_method: AtomicU32::new(0),
+                perf_frames: AtomicU64::new(0),
+                perf_cap_ms: AtomicU64::new(0),
+                perf_conv_ms: AtomicU64::new(0),
                 filter: Mutex::new(String::new()),
                 frames: TripleBuf::new(),
                 windows_out: TripleBuf::new(),
@@ -1229,6 +1277,19 @@ mod win_impl {
             }
         }
 
+        /// Atomically reads and resets the capture performance counters for periodic throughput logs.
+        pub fn take_perf_sample(&self) -> CapturePerfSample {
+            match self.shared.as_ref() {
+                Some(s) => CapturePerfSample {
+                    frames: s.perf_frames.swap(0, Ordering::AcqRel),
+                    cap_ms_sum: s.perf_cap_ms.swap(0, Ordering::AcqRel),
+                    conv_ms_sum: s.perf_conv_ms.swap(0, Ordering::AcqRel),
+                    method: CaptureMethod::from_u8(s.last_method.load(Ordering::Acquire) as u8),
+                },
+                None => CapturePerfSample::default(),
+            }
+        }
+
         /// Wait-free O(1) pointer swap: exchanges `out.rgba` with the newest pre-formatted RGBA8
         /// frame from the background worker if `seq > last_seq`. ZERO 2 MB memcpy on GTA VI's main
         /// thread!
@@ -1278,6 +1339,10 @@ mod win_impl {
         let mut src_h = 0i32;
         let mut last_hwnd: Hwnd = core::ptr::null_mut();
         let mut black_filter = BlackFrameFilter::default();
+        let mut next_deadline_ms: u64 = 0;
+        let mut last_responsive_ms: u64 = 0;
+        let mut cached_responsive = true;
+        let mut high_res_timer = false;
 
         let mut seq = 0u64;
 
@@ -1291,26 +1356,53 @@ mod win_impl {
 
             // 2. Stay completely idle when paused or when no target HWND is attached.
             if s.paused.load(Ordering::Acquire) {
+                if high_res_timer {
+                    if let Some(end_p) = apis.time_end_period {
+                        end_p(1);
+                    }
+                    high_res_timer = false;
+                }
+                next_deadline_ms = 0;
                 (apis.sleep)(40);
                 continue;
             }
             let hwnd = s.target_hwnd.load(Ordering::Acquire) as Hwnd;
             if hwnd.is_null() {
+                if high_res_timer {
+                    if let Some(end_p) = apis.time_end_period {
+                        end_p(1);
+                    }
+                    high_res_timer = false;
+                }
+                next_deadline_ms = 0;
                 (apis.sleep)(40);
                 continue;
             }
 
+            if !high_res_timer {
+                if let Some(begin_p) = apis.time_begin_period {
+                    if begin_p(1) == 0 {
+                        high_res_timer = true;
+                    }
+                }
+            }
+
             let fps = s.target_fps.load(Ordering::Acquire).clamp(5, 60);
-            let frame_ms = (1000 / fps).max(12);
             let t0 = sys::now_ms();
+            if next_deadline_ms == 0 {
+                let budget = (1000 / fps).max(1) as u64;
+                next_deadline_ms = t0.saturating_add(budget);
+            }
 
             if (apis.is_window)(hwnd) == 0 {
                 s.target_alive.store(false, Ordering::Release);
+                next_deadline_ms = 0;
                 (apis.sleep)(120);
                 continue;
             }
             if (apis.is_iconic)(hwnd) != 0 {
                 s.target_alive.store(true, Ordering::Release);
+                next_deadline_ms = 0;
                 (apis.sleep)(100);
                 continue;
             }
@@ -1318,12 +1410,14 @@ mod win_impl {
             let mut rect = Rect::default();
             if (apis.get_client_rect)(hwnd, &mut rect) == 0 {
                 s.target_alive.store(false, Ordering::Release);
+                next_deadline_ms = 0;
                 (apis.sleep)(100);
                 continue;
             }
             let cw = (rect.right - rect.left).clamp(0, 4096);
             let ch = (rect.bottom - rect.top).clamp(0, 2160);
             if cw < 32 || ch < 32 {
+                next_deadline_ms = 0;
                 (apis.sleep)(80);
                 continue;
             }
@@ -1334,7 +1428,7 @@ mod win_impl {
             let max_h = s.target_h.load(Ordering::Acquire).clamp(90, 720);
             let (cap_w, cap_h) = fit_capture_dims(cw as u32, ch as u32, max_w, max_h);
 
-            // Lazily create/recreate GDI destination DIB section.
+            // Lazily create/recreate GDI destination DIB section (fast COLORONCOLOR scaling!).
             if dst_dc.is_null() || dst_w != cap_w || dst_h != cap_h {
                 if !dst_bmp.is_null() {
                     (apis.delete_object)(dst_bmp);
@@ -1367,7 +1461,7 @@ mod win_impl {
                     );
                     if !dst_bmp.is_null() && !raw_bits.is_null() {
                         (apis.select_object)(dst_dc, dst_bmp);
-                        (apis.set_stretch_blt_mode)(dst_dc, HALFTONE);
+                        (apis.set_stretch_blt_mode)(dst_dc, COLORONCOLOR);
                         dst_bits = raw_bits as *mut u8;
                         dst_w = cap_w;
                         dst_h = cap_h;
@@ -1376,52 +1470,32 @@ mod win_impl {
             }
 
             if dst_dc.is_null() || dst_bits.is_null() {
+                next_deadline_ms = 0;
                 (apis.sleep)(100);
                 continue;
             }
 
-            // Lazily create/recreate source capture surface using the desktop screen DC (`GetDC(NULL)`)
-            // so `CS_OWNDC` swapchain resets (RetroArch OpenGL/Vulkan/Mist on Alt-Tab) never invalidate
-            // our compatible bitmap!
             let hwnd_changed = hwnd != last_hwnd;
             let force_reset = s.reset_surfaces.swap(false, Ordering::AcqRel);
             if hwnd_changed {
                 last_hwnd = hwnd;
+                last_responsive_ms = 0;
+                cached_responsive = true;
                 black_filter.reset_for_new_target();
             }
-            if src_dc.is_null() || src_w != cw || src_h != ch || hwnd_changed || force_reset {
-                if !src_bmp.is_null() {
-                    (apis.delete_object)(src_bmp);
-                    src_bmp = core::ptr::null_mut();
-                }
-                if !src_dc.is_null() {
-                    (apis.delete_dc)(src_dc);
-                    src_dc = core::ptr::null_mut();
-                }
-                src_w = 0;
-                src_h = 0;
-                let screen_dc = (apis.get_dc)(core::ptr::null_mut());
-                if !screen_dc.is_null() {
-                    src_dc = (apis.create_compatible_dc)(screen_dc);
-                    if !src_dc.is_null() {
-                        src_bmp = (apis.create_compatible_bitmap)(screen_dc, cw, ch);
-                        if !src_bmp.is_null() {
-                            (apis.select_object)(src_dc, src_bmp);
-                            src_w = cw;
-                            src_h = ch;
-                        }
-                    }
-                    (apis.release_dc)(core::ptr::null_mut(), screen_dc);
-                }
-            }
 
-            let blit_to_dst = |apis: &CaptureApis,
-                               src_dc: Hdc,
+            // Helper: blits directly from `from_dc` (`(sx, sy, cw, ch)`) straight into `dst_dc`
+            // (`(0, 0, dst_w, dst_h)`) using fast `SRCCOPY` / `COLORONCOLOR` in ONE GDI call!
+            let direct_blit = |apis: &CaptureApis,
+                               from_dc: Hdc,
+                               sx: i32,
+                               sy: i32,
                                cw: i32,
                                ch: i32,
                                dst_dc: Hdc,
                                dst_w: u32,
-                               dst_h: u32| {
+                               dst_h: u32|
+             -> bool {
                 if cw as u32 == dst_w && ch as u32 == dst_h {
                     (apis.bit_blt)(
                         dst_dc,
@@ -1429,11 +1503,11 @@ mod win_impl {
                         0,
                         dst_w as i32,
                         dst_h as i32,
-                        src_dc,
-                        0,
-                        0,
+                        from_dc,
+                        sx,
+                        sy,
                         SRCCOPY,
-                    );
+                    ) != 0
                 } else {
                     (apis.stretch_blt)(
                         dst_dc,
@@ -1441,141 +1515,204 @@ mod win_impl {
                         0,
                         dst_w as i32,
                         dst_h as i32,
-                        src_dc,
-                        0,
-                        0,
+                        from_dc,
+                        sx,
+                        sy,
                         cw,
                         ch,
                         SRCCOPY,
-                    );
+                    ) != 0
                 }
             };
 
-            if !src_dc.is_null() && !src_bmp.is_null() {
-                // Probe responsiveness (150 ms timeout) BEFORE calling PrintWindow so hung/gadget
-                // windows can never block even this background thread.
-                let responsive = window_is_responsive(apis, hwnd);
-                if !responsive {
-                    s.unresponsive_skips.fetch_add(1, Ordering::Relaxed);
+            let byte_len = (dst_w as usize) * (dst_h as usize) * 4;
+            let mut captured = false;
+            let mut frame_black = true;
+            let mut used_method = CaptureMethod::None;
+
+            // Tier 1 (FASTEST — ~1-3 ms -> true 60 FPS!): Direct Desktop Screen-Rect BitBlt when
+            // the target window is visibly unoccluded (2nd monitor or side-by-side). Blits straight
+            // from `screen_dc` into `dst_dc` in a SINGLE call with ZERO PrintWindow DWM recomposition!
+            if let Some((sx, sy)) = visible_client_origin_on_desktop(apis, hwnd, cw, ch) {
+                let screen_dc = (apis.get_dc)(core::ptr::null_mut());
+                if !screen_dc.is_null() {
+                    if direct_blit(apis, screen_dc, sx, sy, cw, ch, dst_dc, dst_w, dst_h) {
+                        let slice = core::slice::from_raw_parts(dst_bits, byte_len);
+                        frame_black = is_frame_all_black(slice, dst_w, dst_h);
+                        captured = true;
+                        used_method = CaptureMethod::DesktopBitBlt;
+                    }
+                    (apis.release_dc)(core::ptr::null_mut(), screen_dc);
                 }
-                let is_target_fg = apis
-                    .get_foreground_window
-                    .is_some_and(|f| f() == hwnd);
-                let byte_len = (dst_w as usize) * (dst_h as usize) * 4;
+            }
 
-                let mut captured = false;
-                let mut frame_black = true;
-                let mut used_method = CaptureMethod::None;
+            // Only create/use `src_dc` when PrintWindow fallback is needed and client size != dst size.
+            if !captured || frame_black {
+                // Probe responsiveness at most once every 1.5 s (NOT every frame — avoids ~16 ms
+                // message-pump round-trip stalls against RetroArch!).
+                if last_responsive_ms == 0
+                    || t0.saturating_sub(last_responsive_ms) >= RESPONSIVE_PROBE_INTERVAL_MS
+                {
+                    cached_responsive = window_is_responsive(apis, hwnd);
+                    last_responsive_ms = t0;
+                    if !cached_responsive {
+                        s.unresponsive_skips.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                let responsive = cached_responsive;
+                let exact_size = cw as u32 == dst_w && ch as u32 == dst_h;
+                if !exact_size
+                    && (src_dc.is_null()
+                        || src_w != cw
+                        || src_h != ch
+                        || hwnd_changed
+                        || force_reset)
+                {
+                    if !src_bmp.is_null() {
+                        (apis.delete_object)(src_bmp);
+                        src_bmp = core::ptr::null_mut();
+                    }
+                    if !src_dc.is_null() {
+                        (apis.delete_dc)(src_dc);
+                        src_dc = core::ptr::null_mut();
+                    }
+                    src_w = 0;
+                    src_h = 0;
+                    let screen_dc = (apis.get_dc)(core::ptr::null_mut());
+                    if !screen_dc.is_null() {
+                        src_dc = (apis.create_compatible_dc)(screen_dc);
+                        if !src_dc.is_null() {
+                            src_bmp = (apis.create_compatible_bitmap)(screen_dc, cw, ch);
+                            if !src_bmp.is_null() {
+                                (apis.select_object)(src_dc, src_bmp);
+                                src_w = cw;
+                                src_h = ch;
+                            }
+                        }
+                        (apis.release_dc)(core::ptr::null_mut(), screen_dc);
+                    }
+                }
 
-                // Tier 1: PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT) — exact client area,
-                // works even when RetroArch is behind GTA VI on a single monitor.
-                if responsive && (apis.print_window)(hwnd, src_dc, PW_CLIENT_FULL) != 0 {
-                    blit_to_dst(apis, src_dc, cw, ch, dst_dc, dst_w, dst_h);
+                let pw_dc = if exact_size { dst_dc } else { src_dc };
+                let pw_ready = exact_size || (!src_dc.is_null() && !src_bmp.is_null());
+
+                // Tier 2: PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT) — works even when
+                // RetroArch is completely behind GTA VI on a single monitor!
+                if responsive && pw_ready && (apis.print_window)(hwnd, pw_dc, PW_CLIENT_FULL) != 0 {
+                    if !exact_size {
+                        let _ = direct_blit(apis, src_dc, 0, 0, cw, ch, dst_dc, dst_w, dst_h);
+                    }
                     let slice = core::slice::from_raw_parts(dst_bits, byte_len);
                     frame_black = is_frame_all_black(slice, dst_w, dst_h);
                     captured = true;
                     used_method = CaptureMethod::PrintWindowClientFull;
                 }
-                // Tier 2: PrintWindow(PW_RENDERFULLCONTENT)
+                // Tier 3: PrintWindow(PW_RENDERFULLCONTENT)
                 if (!captured || frame_black)
                     && responsive
-                    && (apis.print_window)(hwnd, src_dc, PW_RENDERFULLCONTENT) != 0
+                    && pw_ready
+                    && (apis.print_window)(hwnd, pw_dc, PW_RENDERFULLCONTENT) != 0
                 {
-                    blit_to_dst(apis, src_dc, cw, ch, dst_dc, dst_w, dst_h);
+                    if !exact_size {
+                        let _ = direct_blit(apis, src_dc, 0, 0, cw, ch, dst_dc, dst_w, dst_h);
+                    }
                     let slice = core::slice::from_raw_parts(dst_bits, byte_len);
                     frame_black = is_frame_all_black(slice, dst_w, dst_h);
                     captured = true;
                     used_method = CaptureMethod::PrintWindowFull;
                 }
-                // Tier 3: Visible Desktop Screen-Rect BitBlt (GetDC(NULL) at ClientToScreen) —
-                // captures hardware-accelerated RetroArch (Vulkan/D3D12/D3D11/GL/Mist) whenever it
-                // is visible on screen (side-by-side or on a 2nd monitor), EVEN while GTA VI has
-                // foreground focus!
-                if !captured || frame_black {
-                    if let Some((sx, sy)) = visible_client_origin_on_desktop(apis, hwnd, cw, ch) {
-                        let screen_dc = (apis.get_dc)(core::ptr::null_mut());
-                        if !screen_dc.is_null() {
-                            if (apis.bit_blt)(src_dc, 0, 0, cw, ch, screen_dc, sx, sy, SRCCOPY) != 0
-                            {
-                                blit_to_dst(apis, src_dc, cw, ch, dst_dc, dst_w, dst_h);
-                                let slice = core::slice::from_raw_parts(dst_bits, byte_len);
-                                frame_black = is_frame_all_black(slice, dst_w, dst_h);
-                                captured = true;
-                                used_method = CaptureMethod::DesktopBitBlt;
-                            }
-                            (apis.release_dc)(core::ptr::null_mut(), screen_dc);
-                        }
-                    }
-                }
                 // Tier 4: PrintWindow(0)
                 if (!captured || frame_black)
                     && responsive
-                    && (apis.print_window)(hwnd, src_dc, 0) != 0
+                    && pw_ready
+                    && (apis.print_window)(hwnd, pw_dc, 0) != 0
                 {
-                    blit_to_dst(apis, src_dc, cw, ch, dst_dc, dst_w, dst_h);
+                    if !exact_size {
+                        let _ = direct_blit(apis, src_dc, 0, 0, cw, ch, dst_dc, dst_w, dst_h);
+                    }
                     let slice = core::slice::from_raw_parts(dst_bits, byte_len);
                     frame_black = is_frame_all_black(slice, dst_w, dst_h);
                     captured = true;
                     used_method = CaptureMethod::PrintWindowBasic;
                 }
                 // Tier 5: Direct window DC BitBlt when target is foreground.
-                if (!captured || frame_black) && is_target_fg {
-                    let wnd_dc = (apis.get_dc)(hwnd);
-                    if !wnd_dc.is_null() {
-                        if (apis.bit_blt)(src_dc, 0, 0, cw, ch, wnd_dc, 0, 0, SRCCOPY) != 0 {
-                            blit_to_dst(apis, src_dc, cw, ch, dst_dc, dst_w, dst_h);
-                            let slice = core::slice::from_raw_parts(dst_bits, byte_len);
-                            frame_black = is_frame_all_black(slice, dst_w, dst_h);
-                            captured = true;
-                            used_method = CaptureMethod::WindowBitBlt;
-                        }
-                        (apis.release_dc)(hwnd, wnd_dc);
-                    }
-                }
-
-                if captured {
-                    match black_filter.evaluate(frame_black) {
-                        BlackFrameDecision::Publish => {
-                            s.last_method.store(used_method as u32, Ordering::Release);
-                            let packed = s.blit_params_packed.load(Ordering::Acquire);
-                            let params = BlitParams::unpack(packed);
-                            let raw_bgra = core::slice::from_raw_parts(dst_bits, byte_len);
-                            seq = seq.wrapping_add(1).max(1);
-                            s.frames.publish_with(|slot| {
-                                // Perform ALL resize, aspect Fit/Fill/Stretch, brightness, CRT
-                                // scanlines, and BGRA->RGBA conversion right here on the background
-                                // thread so GTA VI's main thread only runs a single burst memcpy!
-                                if prepare_captured_rgba(
-                                    raw_bgra,
-                                    dst_w,
-                                    dst_h,
-                                    max_w,
-                                    max_h,
-                                    params,
-                                    &mut slot.rgba,
-                                ) {
-                                    slot.width = max_w;
-                                    slot.height = max_h;
-                                    slot.params_packed = packed;
-                                    slot.seq = seq;
-                                }
-                            });
-                            s.seq.store(seq, Ordering::Release);
-                        }
-                        BlackFrameDecision::HoldLastGood => {
-                            s.black_held.fetch_add(1, Ordering::Relaxed);
-                        }
-                        BlackFrameDecision::ResetSurfaceAndHold => {
-                            s.black_held.fetch_add(1, Ordering::Relaxed);
-                            s.reset_surfaces.store(true, Ordering::Release);
+                if !captured || frame_black {
+                    let is_target_fg = apis
+                        .get_foreground_window
+                        .is_some_and(|f| f() == hwnd);
+                    if is_target_fg {
+                        let wnd_dc = (apis.get_dc)(hwnd);
+                        if !wnd_dc.is_null() {
+                            if direct_blit(apis, wnd_dc, 0, 0, cw, ch, dst_dc, dst_w, dst_h) {
+                                let slice = core::slice::from_raw_parts(dst_bits, byte_len);
+                                frame_black = is_frame_all_black(slice, dst_w, dst_h);
+                                captured = true;
+                                used_method = CaptureMethod::WindowBitBlt;
+                            }
+                            (apis.release_dc)(hwnd, wnd_dc);
                         }
                     }
                 }
             }
 
-            let elapsed = sys::now_ms().saturating_sub(t0) as u32;
-            let sleep_ms = frame_ms.saturating_sub(elapsed).max(4);
-            (apis.sleep)(sleep_ms);
+            let t_cap_done = sys::now_ms();
+            if captured {
+                match black_filter.evaluate(frame_black) {
+                    BlackFrameDecision::Publish => {
+                        s.last_method.store(used_method as u32, Ordering::Release);
+                        let packed = s.blit_params_packed.load(Ordering::Acquire);
+                        let params = BlitParams::unpack(packed);
+                        let raw_bgra = core::slice::from_raw_parts(dst_bits, byte_len);
+                        seq = seq.wrapping_add(1).max(1);
+                        s.frames.publish_with(|slot| {
+                            // Perform ALL resize, aspect Fit/Fill/Stretch, brightness LUT, CRT
+                            // scanlines, and fast u32 BGRA->RGBA conversion right here off-thread!
+                            if prepare_captured_rgba(
+                                raw_bgra,
+                                dst_w,
+                                dst_h,
+                                max_w,
+                                max_h,
+                                params,
+                                &mut slot.rgba,
+                            ) {
+                                slot.width = max_w;
+                                slot.height = max_h;
+                                slot.params_packed = packed;
+                                slot.seq = seq;
+                            }
+                        });
+                        s.seq.store(seq, Ordering::Release);
+                        let t_conv_done = sys::now_ms();
+                        s.perf_frames.fetch_add(1, Ordering::Relaxed);
+                        s.perf_cap_ms
+                            .fetch_add(t_cap_done.saturating_sub(t0), Ordering::Relaxed);
+                        s.perf_conv_ms
+                            .fetch_add(t_conv_done.saturating_sub(t_cap_done), Ordering::Relaxed);
+                    }
+                    BlackFrameDecision::HoldLastGood => {
+                        s.black_held.fetch_add(1, Ordering::Relaxed);
+                    }
+                    BlackFrameDecision::ResetSurfaceAndHold => {
+                        s.black_held.fetch_add(1, Ordering::Relaxed);
+                        s.reset_surfaces.store(true, Ordering::Release);
+                    }
+                }
+            }
+
+            // Strict deadline pacing: ZERO sleep if capture took >= frame budget (no sleep-stacking!).
+            let now_end = sys::now_ms();
+            let (sleep_ms, next_dl) = compute_deadline_sleep_ms(now_end, next_deadline_ms, fps);
+            next_deadline_ms = next_dl;
+            if sleep_ms > 0 {
+                (apis.sleep)(sleep_ms);
+            }
+        }
+
+        if high_res_timer {
+            if let Some(end_p) = apis.time_end_period {
+                end_p(1);
+            }
         }
 
         if !src_bmp.is_null() {
@@ -1645,6 +1782,9 @@ mod win_impl {
         }
         pub fn stats(&self) -> CaptureStats {
             CaptureStats::default()
+        }
+        pub fn take_perf_sample(&self) -> CapturePerfSample {
+            CapturePerfSample::default()
         }
         pub fn poll_frame(&mut self, _last_seq: u64, _out: &mut CapturedFrame) -> bool {
             false

@@ -159,9 +159,9 @@
         <select id="fps">
           <option value="15">15 FPS</option>
           <option value="24">24 FPS</option>
-          <option value="30">30 FPS (Recommended)</option>
+          <option value="30">30 FPS</option>
           <option value="45">45 FPS</option>
-          <option value="60">60 FPS</option>
+          <option value="60">60 FPS (Recommended)</option>
         </select>
       </label>
       <label>Aspect Ratio Mode
@@ -226,7 +226,7 @@
     $('window_filter').value = m.window_filter || '';
     $('stream_url').value = m.stream_url || '';
     $('resolution').value = m.resolution || '540p';
-    $('fps').value = String(m.fps || 30);
+    $('fps').value = String(m.fps || 60);
     $('aspect').value = m.aspect || 'fit';
     $('pip').value = m.pip || 'off';
     $('slideshow_secs').value = String(m.slideshow_secs ?? 10);
