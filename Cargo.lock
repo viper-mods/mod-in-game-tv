@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "viper-in-game-tv"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "miniz_oxide",
  "viper",

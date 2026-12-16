@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.4
+
+- **Fixed: Focus Camera zooming onto the back of TVs or clipping outside hotel windows.**
+  - Fixed RAGE TV prop canonical front-normal sign (`-basis[1]` / `-Forward` instead of `+basis[1]` when `ly < lx`), plus `T10` emissive screen companion front-glass offset refinement.
+  - Added **Smart Player-Side Auto-Facing**: when entering Focus Mode within 12 m of a TV, if the candidate normal points away from the player (`dot(front_normal, player_pos - tv_pos) < 0`), Focus Mode automatically orients to the player's room side so hotel/motel TVs backed against exterior windows never push the camera outside.
+  - Added **Small-Room / Window-Safe Camera Distance & Raycast Clearance**: tightened the Focus Camera distance curve (`0.95–1.75 m`) and added `Game::raycast(..., Hits::MAP)` wall/window probes with a `0.28 m` safety margin (plus an open-room tiebreaker when edge-on or far) so the camera stays cleanly inside cramped motel/hotel rooms.
+  - Made **Flip Focus Side (Front / Back)** apply live to the active Focus Camera (with a new optional unbound `flip_focus_side` action), reset stale `v0.1.3` flip-side overrides (`tv_flip_v2`), and turned the player directly toward Jason's TV on **Go to: Jason's Living Room TV**.
+
 ## v0.1.3
 
 - **Fixed: Focus / Emulator Pass-Through no longer leaves the VIper Mod Menu open or traps controller input.**
