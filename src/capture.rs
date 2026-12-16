@@ -16,9 +16,12 @@
 //!   and auto-pick only attaches to genuine emulators, media players, or browsers.
 
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering};
+
+use crate::gpu_tex::{blit_frame_rgba, BlitParams};
 
 /// High-level category for prioritising emulators and media players at the top of the window list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,13 +69,59 @@ impl WindowEntry {
     }
 }
 
-/// Captured BGRA8 frame (top-down, tightly packed `width * 4` stride).
+/// Captured frame pre-converted & resized to exact TV texture `width × height` RGBA8 on the
+/// background capture thread (so GTA VI's main thread does ZERO pixel conversion/resizing and
+/// ZERO 2 MB frame copying!).
 #[derive(Clone, Debug, Default)]
 pub struct CapturedFrame {
     pub width: u32,
     pub height: u32,
     pub seq: u64,
-    pub bgra: Vec<u8>,
+    /// Packed [`BlitParams`] used when pre-formatting `rgba` on the capture worker.
+    pub params_packed: u32,
+    /// Pre-formatted top-down `width × height` RGBA8 pixel buffer (ready for burst `memcpy` into
+    /// `SgaImage`).
+    pub rgba: Vec<u8>,
+}
+
+/// Pure off-thread frame formatter: converts raw BGRA8 (`src_w × src_h`) into exact TV texture
+/// dimensions (`dst_w × dst_h` RGBA8) with aspect Fit/Fill/Stretch, brightness, and optional CRT
+/// scanlines, reusing `out_rgba` without reallocating when dimensions stay constant.
+pub fn prepare_captured_rgba(
+    src_bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    mut params: BlitParams,
+    out_rgba: &mut Vec<u8>,
+) -> bool {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return false;
+    }
+    let src_stride = (src_w as usize).saturating_mul(4);
+    let need_src = (src_h as usize).saturating_mul(src_stride);
+    let dst_pitch = (dst_w as usize).saturating_mul(4);
+    let need_dst = (dst_h as usize).saturating_mul(dst_pitch);
+    if need_src == 0 || need_dst == 0 || src_bgra.len() < need_src {
+        return false;
+    }
+    if out_rgba.len() != need_dst {
+        *out_rgba = vec![0u8; need_dst];
+    }
+    params.src_bgra = true;
+    blit_frame_rgba(
+        src_bgra,
+        src_w,
+        src_h,
+        src_stride,
+        out_rgba,
+        dst_w,
+        dst_h,
+        dst_pitch,
+        params,
+    );
+    true
 }
 
 /// Wait-free single-producer / single-consumer atomic triple-buffer.
@@ -117,6 +166,12 @@ impl<T: Default> TripleBuf<T> {
     /// Consumer-only: returns `Some(&T)` if a fresh value was published since the last call.
     /// Wait-free (one atomic load + swap; never blocks).
     pub unsafe fn read_latest(&self) -> Option<&T> {
+        self.read_latest_mut().map(|r| &*r)
+    }
+
+    /// Consumer-only: returns `Some(&mut T)` for the exclusively owned reader slot so the consumer
+    /// can swap large `Vec<u8>` buffers in O(1) with ZERO 2 MB memcpy on GTA VI's main thread!
+    pub unsafe fn read_latest_mut(&self) -> Option<&mut T> {
         let cur = self.middle.load(Ordering::Acquire);
         if (cur & 4) == 0 {
             return None;
@@ -125,7 +180,7 @@ impl<T: Default> TripleBuf<T> {
         let prev = self.middle.swap(ri as u32, Ordering::AcqRel);
         let next_ri = (prev & 3) as usize;
         *self.reader_idx.get() = next_ri;
-        Some(&*self.slots[next_ri].get())
+        Some(&mut *self.slots[next_ri].get())
     }
 }
 
@@ -527,7 +582,6 @@ mod win_impl {
     use super::*;
     use alloc::string::ToString;
     use alloc::sync::Arc;
-    use alloc::vec;
     use core::ffi::c_void;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use viper_rt::sys::{self, Mutex, WidePath};
@@ -823,23 +877,33 @@ mod win_impl {
         ) != 0
     }
 
-    /// Returns `true` when the current foreground window belongs to the GTA VI process (fast,
-    /// non-blocking, zero static imports). Used to detect Alt-Tab focus loss & regain.
+    static CACHED_GET_FG_WND: AtomicUsize = AtomicUsize::new(0);
+    static CACHED_GET_WND_PID: AtomicUsize = AtomicUsize::new(0);
+
+    /// Returns `true` when the current foreground window belongs to the GTA VI process.
+    /// Function pointers are cached once in atomics (zero PEB/PE export walks per tick!).
     pub fn is_game_foreground() -> bool {
         unsafe {
-            let Some(u32_mod) = win32::find_module("user32.dll") else {
-                return true;
-            };
-            let Some(get_fg): Option<unsafe extern "system" fn() -> Hwnd> =
-                resolve_fn(u32_mod, "GetForegroundWindow")
-            else {
-                return true;
-            };
-            let Some(get_pid): Option<unsafe extern "system" fn(Hwnd, *mut u32) -> u32> =
-                resolve_fn(u32_mod, "GetWindowThreadProcessId")
-            else {
-                return true;
-            };
+            let mut fg_fn = CACHED_GET_FG_WND.load(Ordering::Relaxed);
+            let mut pid_fn = CACHED_GET_WND_PID.load(Ordering::Relaxed);
+            if fg_fn == 0 || pid_fn == 0 {
+                let Some(u32_mod) = win32::find_module("user32.dll") else {
+                    return true;
+                };
+                let Some(p_fg) = win32::find_export(u32_mod, "GetForegroundWindow") else {
+                    return true;
+                };
+                let Some(p_pid) = win32::find_export(u32_mod, "GetWindowThreadProcessId") else {
+                    return true;
+                };
+                fg_fn = p_fg as usize;
+                pid_fn = p_pid as usize;
+                CACHED_GET_FG_WND.store(fg_fn, Ordering::Relaxed);
+                CACHED_GET_WND_PID.store(pid_fn, Ordering::Relaxed);
+            }
+            let get_fg: unsafe extern "system" fn() -> Hwnd = core::mem::transmute(fg_fn);
+            let get_pid: unsafe extern "system" fn(Hwnd, *mut u32) -> u32 =
+                core::mem::transmute(pid_fn);
             let fg = get_fg();
             if fg.is_null() {
                 return false;
@@ -900,6 +964,7 @@ mod win_impl {
         target_w: AtomicU32,
         target_h: AtomicU32,
         target_fps: AtomicU32,
+        blit_params_packed: AtomicU32,
         target_alive: AtomicBool,
         seq: AtomicU64,
         black_held: AtomicU64,
@@ -952,6 +1017,13 @@ mod win_impl {
                 target_w: AtomicU32::new(960),
                 target_h: AtomicU32::new(540),
                 target_fps: AtomicU32::new(30),
+                blit_params_packed: AtomicU32::new(
+                    BlitParams {
+                        src_bgra: true,
+                        ..BlitParams::default()
+                    }
+                    .pack(),
+                ),
                 target_alive: AtomicBool::new(false),
                 seq: AtomicU64::new(0),
                 black_held: AtomicU64::new(0),
@@ -1058,6 +1130,19 @@ mod win_impl {
             }
         }
 
+        pub fn set_effective_fps(&mut self, fps: u32) {
+            if let Some(s) = self.shared.as_ref() {
+                s.target_fps.store(fps.clamp(5, 60), Ordering::Release);
+            }
+        }
+
+        pub fn update_blit_params(&mut self, mut params: BlitParams) {
+            params.src_bgra = true;
+            if let Some(s) = self.shared.as_ref() {
+                s.blit_params_packed.store(params.pack(), Ordering::Release);
+            }
+        }
+
         /// Stops capture & tears down the worker thread cleanly (bounded wait, Arc-safe).
         pub fn stop(&mut self) {
             let Some(s) = self.shared.take() else {
@@ -1111,8 +1196,9 @@ mod win_impl {
             }
         }
 
-        /// Wait-free atomic swap: copies the newest captured BGRA frame into `out` if `seq > last_seq`.
-        /// Never blocks the game thread!
+        /// Wait-free O(1) pointer swap: exchanges `out.rgba` with the newest pre-formatted RGBA8
+        /// frame from the background worker if `seq > last_seq`. ZERO 2 MB memcpy on GTA VI's main
+        /// thread!
         pub fn poll_frame(&mut self, last_seq: u64, out: &mut CapturedFrame) -> bool {
             let Some(s) = self.shared.as_ref() else {
                 return false;
@@ -1121,17 +1207,17 @@ mod win_impl {
             if seq == 0 || seq == last_seq {
                 return false;
             }
-            let Some(src) = (unsafe { s.frames.read_latest() }) else {
+            let Some(src) = (unsafe { s.frames.read_latest_mut() }) else {
                 return false;
             };
-            if src.seq == 0 || src.seq == last_seq || src.bgra.is_empty() {
+            if src.seq == 0 || src.seq == last_seq || src.rgba.is_empty() {
                 return false;
             }
             out.width = src.width;
             out.height = src.height;
             out.seq = src.seq;
-            out.bgra.clear();
-            out.bgra.extend_from_slice(&src.bgra);
+            out.params_packed = src.params_packed;
+            core::mem::swap(&mut out.rgba, &mut src.rgba);
             true
         }
     }
@@ -1418,19 +1504,28 @@ mod win_impl {
                     match black_filter.evaluate(frame_black) {
                         BlackFrameDecision::Publish => {
                             s.last_method.store(used_method as u32, Ordering::Release);
+                            let packed = s.blit_params_packed.load(Ordering::Acquire);
+                            let params = BlitParams::unpack(packed);
+                            let raw_bgra = core::slice::from_raw_parts(dst_bits, byte_len);
                             seq = seq.wrapping_add(1).max(1);
                             s.frames.publish_with(|slot| {
-                                if slot.bgra.len() != byte_len {
-                                    slot.bgra = vec![0u8; byte_len];
+                                // Perform ALL resize, aspect Fit/Fill/Stretch, brightness, CRT
+                                // scanlines, and BGRA->RGBA conversion right here on the background
+                                // thread so GTA VI's main thread only runs a single burst memcpy!
+                                if prepare_captured_rgba(
+                                    raw_bgra,
+                                    dst_w,
+                                    dst_h,
+                                    max_w,
+                                    max_h,
+                                    params,
+                                    &mut slot.rgba,
+                                ) {
+                                    slot.width = max_w;
+                                    slot.height = max_h;
+                                    slot.params_packed = packed;
+                                    slot.seq = seq;
                                 }
-                                core::ptr::copy_nonoverlapping(
-                                    dst_bits,
-                                    slot.bgra.as_mut_ptr(),
-                                    byte_len,
-                                );
-                                slot.width = dst_w;
-                                slot.height = dst_h;
-                                slot.seq = seq;
                             });
                             s.seq.store(seq, Ordering::Release);
                         }
@@ -1498,6 +1593,8 @@ mod win_impl {
         pub fn set_paused(&mut self, _paused: bool) {}
         pub fn request_surface_reset(&mut self) {}
         pub fn update_params(&mut self, _w: u32, _h: u32, _fps: u32) {}
+        pub fn set_effective_fps(&mut self, _fps: u32) {}
+        pub fn update_blit_params(&mut self, _params: BlitParams) {}
         pub fn stop(&mut self) {
             self.active_title.clear();
         }

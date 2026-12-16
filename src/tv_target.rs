@@ -493,6 +493,8 @@ impl ActiveTvBinding {
     /// Updates all bound slots to point at `sga_image`'s view, automatically healing any shader
     /// slot overwritten by GTA VI (or force-reasserting every slot when `force_reassert` is true,
     /// e.g. immediately after Alt-Tab focus regain or initial post-bind settle).
+    /// Zero heap allocations per frame: validates each entity once instead of re-allocating
+    /// `shader_group_shaders` per slot at 30–60 FPS!
     /// Returns `false` if the TV prop or a bound companion streamed out / needs full re-bind.
     pub fn update_image_ex(&mut self, sga_image: usize, force_reassert: bool) -> bool {
         let Some(view) = image_view(sga_image) else {
@@ -503,20 +505,50 @@ impl ActiveTvBinding {
             self.release_held_refs_only();
             return false;
         }
+        // Validate any bound T10 companion entity ONCE per frame (instead of per slot).
+        if self.companion_slots > 0 {
+            let comp_alive = self.candidate.companion.as_ref().is_some_and(|c| {
+                entity_still_matches(
+                    c.entity_ptr,
+                    c.pool_type,
+                    c.model_hash,
+                    c.drawable,
+                    c.shader_group,
+                )
+            });
+            if !comp_alive {
+                self.restore();
+                return false;
+            }
+        }
         let view_changed = view != self.last_view;
         let mut any_invalid = false;
         for s in &mut self.saved {
-            if !slot_still_valid(s) {
+            if !plausible(s.shader) || !is_readable(s.shader, 0x40) {
+                any_invalid = true;
+                continue;
+            }
+            let Some(data) = (unsafe { rd::<usize>(s.shader + nm::SHADER_DATA) }) else {
+                any_invalid = true;
+                continue;
+            };
+            if !plausible(data) || !is_readable(data, 0x20) {
+                any_invalid = true;
+                continue;
+            }
+            let table = unsafe { rd::<usize>(data + INSTANCE_DATA_TABLE_OFFSET) }.unwrap_or(0);
+            let Some(slot_addr) = instance_slot_addr(table, s.slot) else {
+                any_invalid = true;
+                continue;
+            };
+            if !plausible(table) || !is_readable(slot_addr, 8) {
                 any_invalid = true;
                 continue;
             }
             let needs_write = if force_reassert || view_changed {
                 true
             } else {
-                let cur = unsafe { rd::<usize>(s.shader + nm::SHADER_DATA) }
-                    .map(|data| instance_get_texture_view(data, s.slot))
-                    .unwrap_or(0);
-                cur != view
+                instance_get_texture_view(data, s.slot) != view
             };
             if needs_write {
                 shader_set_texture_by_slot(s.shader, s.slot, 0, view, 0);
