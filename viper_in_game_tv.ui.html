@@ -191,6 +191,13 @@
           <option value="center">Center Screen</option>
         </select>
       </label>
+      <label>PiP Behind Menus (Outside Focus Mode)
+        <select id="pip_behind_menu">
+          <option value="dimmed">Dimmed Background (Recommended)</option>
+          <option value="full">Full Brightness Background</option>
+          <option value="hide">Hide While Menu Open</option>
+        </select>
+      </label>
       <label>Slideshow Interval (seconds)
         <select id="slideshow_secs">
           <option value="0">Manual</option>
@@ -250,6 +257,8 @@
     $('emissive_glow').value = ['off', 'soft', 'vivid', 'high'].includes(rawGlow) ? rawGlow : 'vivid';
     const rawPip = String(m.pip || 'off').toLowerCase();
     $('pip').value = rawPip === 'cinema' ? 'center' : (['off', 'top_left', 'top_right', 'bottom_left', 'bottom_right', 'center'].includes(rawPip) ? rawPip : 'off');
+    const rawBehind = String(m.pip_behind_menu || 'dimmed').toLowerCase();
+    $('pip_behind_menu').value = ['dimmed', 'full', 'hide'].includes(rawBehind) ? rawBehind : 'dimmed';
     $('slideshow_secs').value = String(m.slideshow_secs ?? 10);
     const br = Number(m.brightness ?? 100);
     $('brightness').value = String(Math.max(50, Math.min(300, isNaN(br) ? 100 : br)));
@@ -290,6 +299,7 @@
       aspect: $('aspect').value,
       emissive_glow: $('emissive_glow').value,
       pip: $('pip').value,
+      pip_behind_menu: $('pip_behind_menu').value,
       slideshow_secs: Number($('slideshow_secs').value),
       brightness: Number($('brightness').value),
       crt_scanlines: $('crt_scanlines').checked,

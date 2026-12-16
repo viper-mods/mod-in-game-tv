@@ -24,6 +24,172 @@ pub const TV_PIP_IMAGE_ID: u32 = 0x5456_0001;
 pub const TV_PIP_BACKDROP_ID: u32 = 0x5456_0002;
 /// Post-TAA Crisp Front Screen image ID projected onto the front bezel of the locked in-world TV.
 pub const TV_WORLD_SCREEN_ID: u32 = 0x5456_0003;
+/// Translucent dark scrim layered directly over the PiP rectangle (while PiP renders in the
+/// background behind foreground menus!) so menu text over PiP stays razor-sharp and legible.
+pub const TV_PIP_MENU_DIM_ID: u32 = 0x5456_0004;
+
+/// Scaleform `DRAW_LIST` z-order for `viper_images_<slot>` during Focus Theater Zoom:
+/// strictly ABOVE VIper Mod Menus (`ORDER_ON_TOP = 0x4000_0000`) and GTA VI's Pause Menu!
+pub const ORDER_PIP_FOCUS: i32 = g::movie_component::ORDER_ON_TOP + 1;
+/// Scaleform `DRAW_LIST` z-order for `viper_images_<slot>` during gameplay & VIper Mod Menus:
+/// strictly ABOVE GTA VI's normal HUD/minimap, strictly **BELOW** every VIper Mod Menu
+/// (`ORDER_ON_TOP = 0x4000_0000`) so menus render natively in the foreground over live PiP!
+pub const ORDER_PIP_BELOW_VIPER_MENUS: i32 = g::movie_component::ORDER_ON_TOP - 0x1000;
+/// Scaleform `DRAW_LIST` z-order for `viper_images_<slot>` while GTA VI's native Pause Menu / Map
+/// is open (`~1_000_012`): strictly **BELOW** GTA VI's Pause Menu & Map!
+pub const ORDER_PIP_BELOW_PAUSE_MENU: i32 = 0;
+
+/// How Picture-in-Picture behaves while VIper Mod Menus or GTA VI's Pause Menu are open (outside
+/// Focus Mode). In `Dimmed` and `Full`, menus render natively in the **foreground** directly over
+/// top of the live playing PiP window!
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PipBehindMenu {
+    /// Menus in foreground, PiP plays live in the background with a crisp ~57% dim overlay.
+    #[default]
+    Dimmed,
+    /// Menus in foreground, PiP plays live in the background at full 100% brightness.
+    Full,
+    /// Temporarily hides PiP while any menu is open and restores it the frame the menu closes.
+    Hide,
+}
+
+impl PipBehindMenu {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dimmed => "Dimmed (Background)",
+            Self::Full => "Full Brightness (Background)",
+            Self::Hide => "Hide While Menu Open",
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Dimmed => "dimmed",
+            Self::Full => "full",
+            Self::Hide => "hide",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "full" | "bright" | "show" => Self::Full,
+            "hide" | "off" | "hidden" => Self::Hide,
+            _ => Self::Dimmed,
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Dimmed => Self::Full,
+            Self::Full => Self::Hide,
+            Self::Hide => Self::Dimmed,
+        }
+    }
+}
+
+/// Re-orders THIS mod's own `viper_images_<slot>` Scaleform `MovieComponent` inside GTA VI's
+/// `DRAW_LIST` to `desired_order` (under `g::DRAW_LIST_LOCK`, using `MOVIE_DRAW_UNREGISTER` +
+/// `ORDER` write + `MOVIE_DRAW_REGISTER`), putting PiP natively in the background behind VIper
+/// Mod Menus (`0x4000_0000`) and GTA VI's Pause Menu (`~1_000_012`) while jumping back to top
+/// (`0x4000_0001`) during Focus Mode!
+///
+/// Returns `true` once the component was found and updated (or already had `desired_order`), and
+/// `false` if `ImageRuntime` has not yet registered its component in `DRAW_LIST`.
+#[cfg(not(test))]
+pub fn set_pip_image_draw_order(desired_order: i32) -> bool {
+    use viper_rt::layout::game::{movie_component as mc, ui_scene};
+    const VIPER_SCENE_ID: u32 = 0x5649_5052;
+    const SCENE_GENERATIONS: u32 = 64;
+    const SCENE_GEN_STRIDE: u32 = 0x1_0000;
+
+    let mgr_ptr_addr = game_addr(g::UI_SCENE_MGR);
+    if !plausible(mgr_ptr_addr) || !is_readable(mgr_ptr_addr, 8) {
+        return false;
+    }
+    let mgr = unsafe { core::ptr::read_unaligned(mgr_ptr_addr as *const usize) };
+    if !plausible(mgr) {
+        return false;
+    }
+    let (slot, _) = viper_rt::link::slot();
+    let img_slot = slot.wrapping_add(0x100) as u32;
+    let find: extern "C" fn(usize, u32) -> usize =
+        unsafe { core::mem::transmute(game_addr(g::UI_SCENE_FIND.rva)) };
+
+    // Collect our mod's active `viper_images_<slot>` view pointer (checking newest hot-reload gen first).
+    let mut our_view = 0usize;
+    for generation in (0..SCENE_GENERATIONS).rev() {
+        let id = VIPER_SCENE_ID
+            .wrapping_add(img_slot)
+            .wrapping_add(generation.wrapping_mul(SCENE_GEN_STRIDE));
+        let scene = find(mgr, id);
+        if scene == 0 || scene == mgr + ui_scene::MGR_NONE || !plausible(scene) {
+            continue;
+        }
+        if !is_readable(scene + ui_scene::VIEW, 8) {
+            continue;
+        }
+        let view = unsafe { core::ptr::read_unaligned((scene + ui_scene::VIEW) as *const usize) };
+        if plausible(view) {
+            our_view = view;
+            break;
+        }
+    }
+    if our_view == 0 {
+        return false;
+    }
+
+    let lock_addr = game_addr(g::DRAW_LIST_LOCK);
+    let list_addr = game_addr(g::DRAW_LIST);
+    let expected_vt = game_addr(g::MOVIE_COMPONENT_VTABLE);
+    if !plausible(lock_addr) || !plausible(list_addr) || !is_readable(list_addr, 16) {
+        return false;
+    }
+    unsafe {
+        let lock_enter: extern "C" fn(usize) = core::mem::transmute(game_addr(g::LOCK_ENTER.rva));
+        let lock_leave: extern "C" fn(usize) = core::mem::transmute(game_addr(g::LOCK_LEAVE.rva));
+        let unreg: extern "C" fn(usize) =
+            core::mem::transmute(game_addr(g::MOVIE_DRAW_UNREGISTER.rva));
+        let reg: extern "C" fn(usize, u8) =
+            core::mem::transmute(game_addr(g::MOVIE_DRAW_REGISTER.rva));
+
+        lock_enter(lock_addr);
+        let count = (core::ptr::read_unaligned((list_addr + 4) as *const u32) as usize).min(256);
+        let items = core::ptr::read_unaligned((list_addr + 8) as *const usize);
+        let mut found = false;
+        if plausible(items) && count > 0 && is_readable(items, count * 8) {
+            for i in 0..count {
+                let comp = core::ptr::read_unaligned((items + i * 8) as *const usize);
+                if !plausible(comp) || !is_readable(comp, mc::SIZE) {
+                    continue;
+                }
+                let vt = core::ptr::read_unaligned(comp as *const usize);
+                if vt != expected_vt {
+                    continue;
+                }
+                let v = core::ptr::read_unaligned((comp + mc::VIEW) as *const usize);
+                if v != our_view {
+                    continue;
+                }
+                let cur_order = core::ptr::read_unaligned((comp + mc::ORDER) as *const i32);
+                if cur_order != desired_order {
+                    let flag = core::ptr::read_unaligned((comp + mc::REGISTER_FLAG) as *const u8);
+                    unreg(comp);
+                    core::ptr::write_unaligned((comp + mc::ORDER) as *mut i32, desired_order);
+                    reg(comp, flag);
+                }
+                found = true;
+                break;
+            }
+        }
+        lock_leave(lock_addr);
+        found
+    }
+}
+
+#[cfg(test)]
+pub fn set_pip_image_draw_order(_desired_order: i32) -> bool {
+    true
+}
 /// Default 1080p reference rect for centered 88% Theater Zoom (dynamic stage coordinates are
 /// computed at runtime via [`compute_pip_focus_zoom_rect`] using live `ui_size()`!).
 pub const PIP_FOCUS_ZOOM_RECT: ImageRect = ImageRect {
@@ -950,6 +1116,9 @@ pub struct TvGpuSurface {
     pip_backdrop_rt: Option<RuntimeTexture>,
     pip_backdrop_shown: bool,
     last_backdrop_rect: Option<ImageRect>,
+    pip_menu_dim_rt: Option<RuntimeTexture>,
+    pip_menu_dim_shown: bool,
+    last_menu_dim_rect: Option<ImageRect>,
     world_screen_shown: bool,
     last_world_rect: Option<ImageRect>,
 }
@@ -976,6 +1145,9 @@ impl TvGpuSurface {
             pip_backdrop_rt: None,
             pip_backdrop_shown: false,
             last_backdrop_rect: None,
+            pip_menu_dim_rt: None,
+            pip_menu_dim_shown: false,
+            last_menu_dim_rect: None,
             world_screen_shown: false,
             last_world_rect: None,
         }
@@ -1559,7 +1731,9 @@ impl TvGpuSurface {
 
     /// Updates the Scaleform Picture-in-Picture overlay for live stage dimensions `(ui_w, ui_h)`
     /// and `target_aspect`, smoothly zooming to a centered 88% Theater viewport (`zoom_t: 0..=1`)
-    /// over a full-resolution dimmed backdrop when Focus / Emulator Pass-Through Mode is active!
+    /// over a full-resolution dimmed backdrop when Focus / Emulator Pass-Through Mode is active,
+    /// and optionally applying a crisp ~57% dark scrim (`dim_for_menu`) over ONLY the PiP rect
+    /// while menus render natively in the foreground!
     #[allow(clippy::too_many_arguments)]
     pub fn sync_pip_sized(
         &mut self,
@@ -1570,6 +1744,7 @@ impl TvGpuSurface {
         ui_w: f32,
         ui_h: f32,
         target_aspect: f32,
+        dim_for_menu: bool,
     ) -> Result<()> {
         let Some(rect) = compute_pip_display_rect_for_stage(mode, zoom_t, ui_w, ui_h, target_aspect)
             .filter(|_| active && self.is_ready())
@@ -1632,15 +1807,72 @@ impl TvGpuSurface {
         let Some((dict, tex_hash)) = self.ensure_ui_txd(g) else {
             return Ok(());
         };
+        let mut pip_repushed = false;
         if !self.pip_shown || self.last_pip_rect != Some(rect) {
             let _ = g.show_image(TV_PIP_IMAGE_ID, dict, tex_hash, rect);
             self.pip_shown = true;
             self.last_pip_rect = Some(rect);
+            pip_repushed = true;
+        }
+
+        // 3. Optional subtle dark dim scrim layered directly over ONLY the PiP rect while menus
+        //    render in the foreground (`PipBehindMenu::Dimmed`), keeping overlapping menu text
+        //    razor-sharp at 0.00 ms CPU cost and zero effect on the 3D TV!
+        if dim_for_menu && !want_backdrop {
+            if self.pip_menu_dim_rt.is_none() {
+                let mut scrim = vec![0u8; 4 * 4 * 4];
+                for px in scrim.chunks_exact_mut(4) {
+                    px[0] = 4;
+                    px[1] = 6;
+                    px[2] = 10;
+                    px[3] = 145; // ~57% smooth dim scrim over PiP while menus sit in foreground
+                }
+                if let Ok(rt) = g.create_texture("viper_in_game_tv_pip_dim", 4, 4, &scrim) {
+                    self.pip_menu_dim_rt = Some(rt);
+                }
+            }
+            if pip_repushed {
+                // Ensure scrim stays stacked ABOVE the newly re-pushed PiP rect!
+                self.last_menu_dim_rect = None;
+            }
+            if (!self.pip_menu_dim_shown || self.last_menu_dim_rect != Some(rect))
+                && self.pip_menu_dim_rt.is_some()
+            {
+                if let Some(dim_rt) = self.pip_menu_dim_rt {
+                    if dim_rt.is_ready(g) {
+                        if let Some(dim_dict) = dim_rt.dict(g) {
+                            let dim_ptr = engine::txd_dict(dim_dict.slot());
+                            if plausible(dim_ptr) {
+                                let dim_entries = unsafe { engine::txd_entries(dim_ptr) };
+                                if let Some(&(dim_hash, _)) = dim_entries.first() {
+                                    let _ = g.show_image(
+                                        TV_PIP_MENU_DIM_ID,
+                                        dim_dict,
+                                        dim_hash,
+                                        rect,
+                                    );
+                                    self.pip_menu_dim_shown = true;
+                                    self.last_menu_dim_rect = Some(rect);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if self.pip_menu_dim_shown {
+            g.hide_image(TV_PIP_MENU_DIM_ID);
+            self.pip_menu_dim_shown = false;
+            self.last_menu_dim_rect = None;
         }
         Ok(())
     }
 
     pub fn hide_pip(&mut self, g: &Game<'_>) {
+        if self.pip_menu_dim_shown {
+            g.hide_image(TV_PIP_MENU_DIM_ID);
+            self.pip_menu_dim_shown = false;
+        }
+        self.last_menu_dim_rect = None;
         if self.pip_shown {
             g.hide_image(TV_PIP_IMAGE_ID);
             self.pip_shown = false;
@@ -1662,6 +1894,9 @@ impl TvGpuSurface {
         }
         if let Some(bg) = self.pip_backdrop_rt.take() {
             bg.release(g);
+        }
+        if let Some(dim) = self.pip_menu_dim_rt.take() {
+            dim.release(g);
         }
         self.release_images();
     }
