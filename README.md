@@ -12,7 +12,7 @@ Stream **emulators** (play PCSX2 / *GTA Vice City Stories*, RetroArch, PPSSPP, D
 - **Focus / Emulator Pass-Through Mode**:
   - Smoothly points a living-room camera at the locked TV and temporarily suppresses GTA VI controls so your controller drives your emulator directly while you watch it on Jason's TV.
 - **Smart TV Targeting & Selective Screen-Shader Lock**:
-  - **Lock TV I'm Looking At**, **Lock Nearest TV**, or **Cycle Nearby TV Candidates**.
+  - **Lock Nearest / Aimed TV**, or step through candidates with **TV Target & Safehouses → Cycle Next Nearby TV**.
   - On multi-material TVs (bezel + stand + screen glass), cycle **Screen Shader** to bind exclusively onto the glass screen; your choice is remembered per model.
   - Quick safehouse teleports: **Jason's House**, **Ch.4 Hotel Suite 701**, **Watson Bay Safehouse**, **Raul's Houseboat**, and **Big Day Motel**.
   - **Picture-in-Picture / Cinema Wall** fallback works anywhere (outdoors or inside vehicles) using the exact same live texture.
@@ -31,10 +31,16 @@ Stream **emulators** (play PCSX2 / *GTA Vice City Stories*, RetroArch, PPSSPP, D
 
 ## Playing PCSX2 / Emulators on Jason's TV
 
-1. Open **PCSX2** (or RetroArch / PPSSPP / Dolphin / RPCS3) and load your game (e.g. *GTA: Vice City Stories*). Keep the emulator window open (unminimized; it can sit behind GTA VI).
-2. In PCSX2/RetroArch settings, enable background controller input if you want to keep GTA VI focused while driving the emulator with your gamepad.
-3. In GTA VI, open the **In-Game TV** menu → **TV Target → Teleport to Jason's House TV** (or walk up to any TV and pick **Lock TV I'm Looking At**).
-4. Pick **Source → Window / Emulator Capture**, choose **PCSX2** from the **Select Window / Emulator** submenu, and optionally toggle **Focus / Pass-Through Mode** to sit back and play right on Jason's TV!
+Everything happens in the mod's own VIper menu: nothing is added to the game's TV screen.
+
+1. Open **PCSX2** (or RetroArch / PPSSPP / Dolphin / RPCS3) and load your game (e.g. *GTA: Vice City Stories*). Keep the emulator window open and not minimized; it can sit behind GTA VI. For pass-through (step 6), enable background controller input in the emulator's settings.
+2. In GTA VI, open the **In-Game TV** menu (see **Controls** above).
+3. Turn **TV Power** **ON**. It is the first item in the menu and starts **OFF** on every launch (unless you turn on **Auto Power On at Launch** in the mod's launcher settings).
+4. Go to **TV Target & Safehouses → Go to: Jason's Living Room TV**, or stand in front of any TV and pick **Lock Nearest / Aimed TV**. You should see a "Locked …" message.
+5. Open **Window & Emulator Capture**, press **Refresh Open Windows**, then pick **PCSX2** from the list (or use **Auto-Select Best Emulator / Window**).
+6. Optional: turn on **Focus / Emulator Pass-Through** to zoom in and send your controller to the emulator. Press Esc or hold L3 + R3 to leave it.
+
+**Quick test without capture**: **Local Media & Broadcast Channels → Broadcast Channel**. If a channel shows on the locked TV, locking and rendering work, and any problem is only in the window capture.
 
 ## Building
 
